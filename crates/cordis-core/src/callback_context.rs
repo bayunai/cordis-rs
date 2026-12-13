@@ -19,14 +19,21 @@ tokio::task_local! {
     pub(crate) static SHUTDOWN_COORDINATOR: ();
 }
 
-pub(crate) fn in_user_lifecycle_callback() -> bool {
-    USER_LIFECYCLE_CALLBACK.try_with(|_| ()).is_ok()
+tokio::task_local! {
+    /// 嵌套派发（包括 waterfall 的 next）必须保留所有尚未退出的监听作用域。
+    pub(crate) static EVENT_SCOPES: Vec<EffectScope>;
 }
 
-pub(crate) fn current_lifecycle_scope() -> Option<EffectScope> {
-    USER_LIFECYCLE_CALLBACK
-        .try_with(|frame| frame.scope.clone())
-        .ok()
+pub(crate) fn current_lifecycle_scopes() -> Vec<EffectScope> {
+    EVENT_SCOPES.try_with(Clone::clone).unwrap_or_else(|_| {
+        USER_LIFECYCLE_CALLBACK
+            .try_with(|frame| vec![frame.scope.clone()])
+            .unwrap_or_default()
+    })
+}
+
+pub(crate) fn in_user_lifecycle_callback() -> bool {
+    EVENT_SCOPES.try_with(|_| ()).is_ok() || USER_LIFECYCLE_CALLBACK.try_with(|_| ()).is_ok()
 }
 
 pub(crate) fn in_shutdown_coordinator() -> bool {

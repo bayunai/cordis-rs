@@ -158,12 +158,14 @@ Provider 开始释放时先标记 retiring，拒绝新绑定并请求已有消�
 
 同 ID 锁定 **模式 + TypeId**。Observe / Waterfall / Serial / Parallel 四模式。
 
+派发快照只确定候选顺序。显式退订或所属 Scope 开始释放后，跳过尚未进入的回调；Waterfall 继续传给下一项。已进入的过滤器和监听器计入所属 Scope 的执行数，受控释放等待其返回或 Future 被丢弃后再执行清理。异步监听器应响应所属 Scope 的取消令牌。嵌套事件保留外层回调的等待关系，反向等待返回 `LifecycleReentrant`。
+
 监听选项（`*_with_options` / `ListenOptions`）：
 
 - `once`：真正调用前原子注销，并发派发最多执行一次
 - `prepend`：同事件列表内优先于普通监听器；多个 prepend 最新注册优先
 - `global`：Runtime 内同 ID 广播（先于祖先链本地监听器）；无 isolate 事件过滤
-- `filter`：同步 `Fn(&T) -> Result<bool, CoreError>`；`false` 跳过，`Err` 中止（Parallel 计入聚合）
+- `filter`：同步 `Fn(&T) -> Result<bool, CoreError>`；`false` 跳过，`Err` 中止（Parallel 在启动任何回调前完成过滤，只有回调错误参与聚合）
 
 无选项的 `on*` 保持默认行为。配置覆盖见 `intercept`（独立于 Event）。
 

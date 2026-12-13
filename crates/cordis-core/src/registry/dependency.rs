@@ -90,11 +90,12 @@ impl Registry {
 
     /// 等待 target 的释放是否会反过来等待当前用户生命周期回调。
     pub(crate) fn check_lifecycle_wait(&self, target: &EffectScope) -> Result<(), CoreError> {
-        let Some(current) = crate::callback_context::current_lifecycle_scope() else {
+        let frames = crate::callback_context::current_lifecycle_scopes();
+        if frames.is_empty() {
             return Ok(());
         };
         let state = self.state.lock().map_err(|_| CoreError::ContextDisposed)?;
-        if reaches(&state, target, &current) {
+        if let Some(current) = frames.iter().find(|scope| reaches(&state, target, scope)) {
             return Err(CoreError::LifecycleReentrant {
                 scope: current.id(),
             });

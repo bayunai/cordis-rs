@@ -6,7 +6,7 @@
 use crate::{
     Context, CoreError, PluginDefinitionId,
     callback_context::{
-        SHUTDOWN_COORDINATOR, current_lifecycle_scope, in_shutdown_coordinator,
+        SHUTDOWN_COORDINATOR, current_lifecycle_scopes, in_shutdown_coordinator,
         in_user_lifecycle_callback,
     },
     context::ContextInner,
@@ -281,11 +281,12 @@ impl Runtime {
     ///
     /// 即使部分 Fiber 释放失败，仍会尝试释放同组其余实例并清理分组，再返回聚合错误。
     pub async fn unmount(&self, key: PluginDefinitionId) -> Result<usize, CoreError> {
-        if let Some(frame_scope) = current_lifecycle_scope() {
+        let frames = current_lifecycle_scopes();
+        if !frames.is_empty() {
             let targets = self.inner.registry.fibers_for_definition(key)?;
             for fiber in &targets {
                 for scope in fiber.scopes_awaited_by_unmount() {
-                    if frame_scope.is_same_tree_as(&scope) {
+                    if frames.iter().any(|frame| frame.is_same_tree_as(&scope)) {
                         return Err(CoreError::UnmountReentrant);
                     }
                     match self.inner.registry.check_lifecycle_wait(&scope) {

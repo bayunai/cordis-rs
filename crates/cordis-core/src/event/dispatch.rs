@@ -2,14 +2,70 @@
 //!
 //! 执行已选中的监听器；事件不控制、不回滚 Core 生命周期。
 
-use crate::{Context, CoreError, registry::Registry};
+use crate::{
+    Context, CoreError,
+    callback_context::{EVENT_SCOPES, current_lifecycle_scopes},
+    effect::{EffectScope, ExecutionGuard},
+    registry::Registry,
+};
 use futures_util::future::join_all;
 use std::{
     any::{Any, TypeId},
     sync::{Arc, atomic::Ordering},
 };
 
-use super::listener::{ErasedNext, EventHandlerKind, EventMode};
+use super::listener::{ErasedNext, EventHandlerKind, EventMode, ListenMeta};
+
+struct Candidate {
+    id: u64,
+    owner: EffectScope,
+    meta: ListenMeta,
+}
+
+impl Candidate {
+    fn new(listener: &super::listener::EventListener) -> Self {
+        Self {
+            id: listener.id,
+            owner: listener.context.inner.scope.clone(),
+            meta: listener.meta.clone(),
+        }
+    }
+
+    fn scopes(&self) -> Vec<EffectScope> {
+        let mut scopes = current_lifecycle_scopes();
+        scopes.push(self.owner.clone());
+        scopes
+    }
+
+    fn matches(&self, payload: &(dyn Any + Send + Sync)) -> Result<bool, CoreError> {
+        if self.meta.removed.load(Ordering::Acquire) || self.owner.is_disposed() {
+            return Ok(false);
+        }
+        if self.meta.filter.is_none() {
+            return Ok(true);
+        }
+        let Ok(_guard) = self.owner.begin_execution() else {
+            return Ok(false);
+        };
+        EVENT_SCOPES.sync_scope(self.scopes(), || {
+            Registry::apply_filter(&self.meta.filter, payload)
+        })
+    }
+
+    // 过滤与真正执行之间可能发生退订或卸载。once 与显式退订竞争同一标志。
+    fn enter(&self, registry: &Registry, event: &'static str) -> Option<ExecutionGuard> {
+        let guard = self.owner.begin_execution().ok()?;
+        if self.meta.once {
+            if self.meta.removed.swap(true, Ordering::AcqRel) {
+                return None;
+            }
+            registry.unsubscribe_event(event, self.id);
+        } else if self.meta.removed.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(guard)
+    }
+}
 
 impl Registry {
     pub(crate) fn emit_event(
@@ -30,28 +86,23 @@ impl Registry {
                     let EventHandlerKind::Observe(handler) = &listener.kind else {
                         unreachable!();
                     };
-                    (listener.id, handler.clone(), listener.meta.clone())
+                    (Candidate::new(listener), handler.clone())
                 })
                 .collect::<Vec<_>>()
         };
-        for (id, handler, meta) in selected {
-            if !Self::apply_filter(&meta.filter, payload)? {
+        for (candidate, handler) in selected {
+            if !candidate.matches(payload)? {
                 continue;
             }
-            if meta.once {
-                if meta
-                    .once_gate
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    continue;
-                }
-                self.unsubscribe_event(event_id, id);
-            }
-            handler(payload).map_err(|error| match error {
-                CoreError::EventListener(_) => error,
-                other => CoreError::EventListener(other.to_string()),
-            })?;
+            let Some(_guard) = candidate.enter(self, event_id) else {
+                continue;
+            };
+            EVENT_SCOPES
+                .sync_scope(candidate.scopes(), || handler(payload))
+                .map_err(|error| match error {
+                    CoreError::EventListener(_) => error,
+                    other => CoreError::EventListener(other.to_string()),
+                })?;
         }
         Ok(())
     }
@@ -75,32 +126,29 @@ impl Registry {
                     let EventHandlerKind::Waterfall(handler) = &listener.kind else {
                         unreachable!();
                     };
-                    (listener.id, handler.clone(), listener.meta.clone())
+                    (Candidate::new(listener), handler.clone())
                 })
                 .collect::<Vec<_>>()
         };
 
         let mut next: ErasedNext = Box::new(|boxed| Box::pin(async move { Ok(boxed) }));
-        for (id, handler, meta) in selected.into_iter().rev() {
+        for (candidate, handler) in selected.into_iter().rev() {
             let prev = next;
             let registry = self.clone();
             next = Box::new(move |boxed| {
                 Box::pin(async move {
-                    if !Registry::apply_filter(&meta.filter, boxed.as_ref())? {
+                    if !candidate.matches(boxed.as_ref())? {
                         return prev(boxed).await;
                     }
-                    if meta.once
-                        && meta
-                            .once_gate
-                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                            .is_err()
-                    {
+                    let Some(_guard) = candidate.enter(&registry, event_id) else {
                         return prev(boxed).await;
-                    }
-                    if meta.once {
-                        registry.unsubscribe_event(event_id, id);
-                    }
-                    handler(boxed, prev).await
+                    };
+                    EVENT_SCOPES
+                        .scope(
+                            candidate.scopes(),
+                            async move { handler(boxed, prev).await },
+                        )
+                        .await
                 })
             });
         }
@@ -134,28 +182,24 @@ impl Registry {
                     let EventHandlerKind::Serial(handler) = &listener.kind else {
                         unreachable!();
                     };
-                    (listener.id, handler.clone(), listener.meta.clone())
+                    (Candidate::new(listener), handler.clone())
                 })
                 .collect::<Vec<_>>()
         };
-        for (id, handler, meta) in selected {
-            if !Self::apply_filter(&meta.filter, payload)? {
+        for (candidate, handler) in selected {
+            if !candidate.matches(payload)? {
                 continue;
             }
-            if meta.once {
-                if meta
-                    .once_gate
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    continue;
-                }
-                self.unsubscribe_event(event_id, id);
-            }
-            match handler.invoke(payload).await.map_err(|error| match error {
-                CoreError::EventListener(_) => error,
-                other => CoreError::EventListener(other.to_string()),
-            })? {
+            let Some(_guard) = candidate.enter(self, event_id) else {
+                continue;
+            };
+            match EVENT_SCOPES
+                .scope(candidate.scopes(), async { handler.invoke(payload).await })
+                .await
+                .map_err(|error| match error {
+                    CoreError::EventListener(_) => error,
+                    other => CoreError::EventListener(other.to_string()),
+                })? {
                 Some(boxed) => {
                     let answer = boxed
                         .downcast::<R>()
@@ -186,32 +230,26 @@ impl Registry {
                     let EventHandlerKind::Parallel(handler) = &listener.kind else {
                         unreachable!();
                     };
-                    (listener.id, handler.clone(), listener.meta.clone())
+                    (Candidate::new(listener), handler.clone())
                 })
                 .collect::<Vec<_>>()
         };
         let mut eligible = Vec::new();
-        for (id, handler, meta) in selected {
-            if Self::apply_filter(&meta.filter, payload)? {
-                eligible.push((id, handler, meta));
+        for (candidate, handler) in selected {
+            if candidate.matches(payload)? {
+                eligible.push((candidate, handler));
             }
         }
 
-        let mut handlers = Vec::new();
-        for (id, handler, meta) in eligible {
-            if meta.once {
-                if meta
-                    .once_gate
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    continue;
-                }
-                self.unsubscribe_event(event_id, id);
-            }
-            handlers.push(handler);
-        }
-        let results = join_all(handlers.iter().map(|handler| handler.invoke(payload))).await;
+        let results = join_all(eligible.into_iter().map(|(candidate, handler)| async move {
+            let Some(_guard) = candidate.enter(self, event_id) else {
+                return Ok(());
+            };
+            EVENT_SCOPES
+                .scope(candidate.scopes(), async { handler.invoke(payload).await })
+                .await
+        }))
+        .await;
         let errors = results
             .into_iter()
             .filter_map(|result| match result {

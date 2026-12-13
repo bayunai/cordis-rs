@@ -431,3 +431,161 @@ async fn event_global_crosses_sibling_contexts_local_does_not() {
     assert_eq!(local_hits.load(Ordering::SeqCst), 1);
     assert_eq!(global_hits.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn unsubscribe_skips_selected_listener_and_filter() {
+    let runtime = runtime();
+    let root = runtime.root();
+    let sub = root
+        .on_with_options(
+            PING,
+            ListenOptions::new().filter(|_: &Ping| panic!("stale filter")),
+            |_| panic!("stale handler"),
+        )
+        .unwrap();
+    let sub = Mutex::new(Some(sub));
+    root.on_with_options(PING, ListenOptions::new().prepend(), move |_| {
+        sub.lock().unwrap().take().unwrap().dispose();
+        Ok(())
+    })
+    .unwrap();
+    root.emit(PING, &Ping(1)).unwrap();
+}
+
+#[tokio::test]
+async fn waterfall_skips_disposed_middleware_and_continues() {
+    let runtime = runtime();
+    let root = runtime.root();
+    let effect = root.effect().unwrap();
+    let owner = effect.clone();
+    root.on_waterfall(TRANSFORM, move |value, next| {
+        owner.dispose();
+        async move { next.call(value).await }
+    })
+    .unwrap();
+    effect
+        .as_context()
+        .on_waterfall(TRANSFORM, |_, _| async { panic!("disposed") })
+        .unwrap();
+    root.on_waterfall(TRANSFORM, |value, _| async move { Ok(Ping(value.0 + 1)) })
+        .unwrap();
+    assert_eq!(
+        effect
+            .as_context()
+            .waterfall(TRANSFORM, Ping(2))
+            .await
+            .unwrap(),
+        Ping(3)
+    );
+}
+
+#[tokio::test]
+async fn running_listener_drains_before_async_cleanup() {
+    let runtime = runtime();
+    let effect = runtime.root().effect().unwrap();
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let gate = resume.clone();
+    let finished = Arc::new(AtomicBool::new(false));
+    let done = finished.clone();
+    effect
+        .as_context()
+        .on_serial(DECIDE, move |_| {
+            let gate = gate.clone();
+            let done = done.clone();
+            async move {
+                gate.notified().await;
+                done.store(true, Ordering::SeqCst);
+                Ok(None)
+            }
+        })
+        .unwrap();
+    effect
+        .on_dispose_async(move || async move {
+            assert!(finished.load(Ordering::SeqCst));
+            Ok(())
+        })
+        .unwrap();
+    let dispatch = effect.as_context().serial(DECIDE, &Ping(1));
+    tokio::pin!(dispatch);
+    assert!(futures_util::poll!(&mut dispatch).is_pending());
+    effect.dispose();
+    effect.cancellation_token().cancelled().await;
+    resume.notify_one();
+    dispatch.await.unwrap();
+    effect.dispose_wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn nested_event_cannot_await_outer_listener_disposal() {
+    let runtime = runtime();
+    let root = runtime.root();
+    let effect = root.effect().unwrap();
+    let owner = effect.clone();
+    root.on_parallel(FANOUT, move |_| {
+        let owner = owner.clone();
+        async move {
+            assert!(matches!(
+                owner.dispose_wait().await,
+                Err(CoreError::LifecycleReentrant { .. })
+            ));
+            Ok(())
+        }
+    })
+    .unwrap();
+    effect
+        .as_context()
+        .on_serial(DECIDE, move |_| {
+            let root = root.clone();
+            async move {
+                root.parallel(FANOUT, &Ping(1)).await?;
+                Ok(None)
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        effect.as_context().serial(DECIDE, &Ping(1)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    effect.dispose_wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn dropping_parallel_dispatch_releases_execution_guard() {
+    let runtime = runtime();
+    let effect = runtime.root().effect().unwrap();
+    effect
+        .as_context()
+        .on_parallel(FANOUT, |_| std::future::pending())
+        .unwrap();
+    let mut dispatch = Box::pin(effect.as_context().parallel(FANOUT, &Ping(1)));
+    assert!(futures_util::poll!(&mut dispatch).is_pending());
+    effect.dispose();
+    drop(dispatch);
+    tokio::time::timeout(std::time::Duration::from_secs(2), effect.dispose_wait())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn parallel_rechecks_unsubscribe_after_filtering() {
+    let runtime = runtime();
+    let root = runtime.root();
+    let sub = root
+        .on_parallel(FANOUT, |_| async { panic!("stale callback") })
+        .unwrap();
+    let sub = Mutex::new(Some(sub));
+    root.on_parallel_with_options(
+        FANOUT,
+        ListenOptions::new().filter(move |_: &Ping| {
+            sub.lock().unwrap().take().unwrap().dispose();
+            Ok(true)
+        }),
+        |_| async { Ok(()) },
+    )
+    .unwrap();
+    root.parallel(FANOUT, &Ping(1)).await.unwrap();
+}

@@ -37,7 +37,7 @@ pub(crate) struct ListenMeta {
     pub once: bool,
     pub prepend: bool,
     pub global: bool,
-    pub once_gate: Arc<AtomicBool>,
+    pub removed: Arc<AtomicBool>,
     pub filter: Option<EventFilter>,
 }
 
@@ -52,7 +52,7 @@ impl ListenMeta {
             once,
             prepend,
             global,
-            once_gate: Arc::new(AtomicBool::new(false)),
+            removed: Arc::new(AtomicBool::new(false)),
             filter,
         }
     }
@@ -235,14 +235,24 @@ impl Registry {
     }
 
     pub(crate) fn unsubscribe_event(&self, event_id: &'static str, listener_id: ListenerId) {
-        if let Ok(mut state) = self.state.lock()
-            && let Some(listeners) = state.listeners.get_mut(event_id)
-        {
-            listeners.retain(|item| item.id != listener_id);
-            if listeners.is_empty() {
-                state.listeners.remove(event_id);
-            }
+        let mut state = self.state.lock().expect("event registry");
+        let Some(listeners) = state.listeners.get_mut(event_id) else {
+            return;
+        };
+        let Some(index) = listeners.iter().position(|item| item.id == listener_id) else {
+            return;
+        };
+        let listener = listeners.remove(index);
+        listener
+            .meta
+            .removed
+            .store(true, std::sync::atomic::Ordering::Release);
+        if listeners.is_empty() {
+            state.listeners.remove(event_id);
         }
+        // 回调捕获的对象析构时可能再次访问 Registry。
+        drop(state);
+        drop(listener);
     }
 
     pub(crate) fn select_matching_listeners<'a>(
