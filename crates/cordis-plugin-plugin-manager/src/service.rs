@@ -1,4 +1,4 @@
-//! PluginManager：Entry 库存与启停；委托 ConfigEditor user 层。
+//! PluginManager：Entry 库存与启停；委托 ConfigEditor 按 disabled 来源写回。
 
 use async_trait::async_trait;
 use cordis_core::{Context, CoreError, FiberState, Plugin, ServiceId, ServiceKey};

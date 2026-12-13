@@ -119,7 +119,7 @@ Factory 是静态 Loader 的必要构造边界：Catalog 根据条目 `name` 找
 由两个 Host 插件承接（Loader 无表单兼容 API）：
 
 - **settings**：安全 Schema、脱敏 value、秘密存在状态与字段操作拼装。
-- **config-editor**：deploy ∘ user ∘ home 组成；表单 `edit` / `set_enabled` 只写 user，
+- **config-editor**：deploy ∘ user ∘ home 组成；表单 `edit` / `set_enabled` 按字段来源写入 user 或 home，
   再经根 Include `patches` reconcile。运维整表才走 `commit_source` → `commit_entry_config`。
 
 不建立独立 Settings 存储。普通/热配置都可管理，禁用或失败实例也可修复。Schema 的

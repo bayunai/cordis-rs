@@ -12,7 +12,7 @@ pub use service::{SETTINGS, SettingsCatalogEntry, SettingsPlugin, SettingsServic
 pub use cordis_loader::{ConfigRevision, LoaderControlError};
 pub use cordis_plugin_config_editor::{
     CONFIG_EDITOR, ConfigEditability, ConfigEditorConfig, ConfigEditorPlugin, ConfigEditorService,
-    ConfigReadOnlyReason,
+    ConfigReadOnlyReason, EditLayer,
 };
 
 cordis_core::plugin_definition!(

@@ -25,8 +25,8 @@
 | [`cordis-plugin-timer`](crates/cordis-plugin-timer) | Host 显式挂载的 Effect 作用域计时器能力（timeout / interval / throttle / debounce）。 |
 | [`cordis-plugin-logger-console`](crates/cordis-plugin-logger-console) | Host 显式挂载的控制台日志 exporter；不经 ServiceKey / isolate。 |
 | [`cordis-plugin-include`](crates/cordis-plugin-include) | 可选文件配置树（`cordis:include`）：TOML／JSON／YAML、initial、patches、文件版本检查与原子写回；须 Catalog 显式注册。 |
-| [`cordis-plugin-config-editor`](crates/cordis-plugin-config-editor) | Host 显式挂载的配置编辑器：本机 user patch、base∘user 组成与 reconcile；可选整表 `commit_source`。 |
-| [`cordis-plugin-settings`](crates/cordis-plugin-settings) | Host 显式挂载的配置设置服务：分层 Schema 表单投影（base/user/value）与秘密安全编辑；mutate 只写 user。 |
+| [`cordis-plugin-config-editor`](crates/cordis-plugin-config-editor) | Host 显式挂载的配置编辑器：deploy ∘ user ∘ home 分层组合与 reconcile；可选整表 `commit_source`。 |
+| [`cordis-plugin-settings`](crates/cordis-plugin-settings) | Host 显式挂载的配置设置服务：分层 Schema 表单投影（base/user/value）与秘密安全编辑；mutate 按字段来源写入 user 或 home。 |
 | [`cordis-plugin-plugin-manager`](crates/cordis-plugin-plugin-manager) | Host 显式挂载的插件库存与启停门面（对齐 DSH `pluginManager`）；`set_plugin_enabled` 委托 config-editor。 |
 | [`cordis-testkit`](crates/cordis-testkit) | 测试辅助；不应用于生产宿主。 |
 

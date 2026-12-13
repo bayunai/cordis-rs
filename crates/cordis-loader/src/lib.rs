@@ -32,8 +32,9 @@ pub use catalog::{
     InjectionDescriptorInfo, IsolationDescriptor, IsolationDescriptorInfo,
 };
 pub use config::{
-    CONFIG_VERSION, EntryOptions, EntryPatch, EntryUpdate, ExtensionsConfig, GROUP_NAME,
-    InjectConfig, IsolateConfig, IsolateValue, apply_patches,
+    CONFIG_VERSION, EntryField, EntryOptions, EntryPatch, EntryUpdate, ExtensionsConfig,
+    GROUP_NAME, InjectConfig, IsolateConfig, IsolateValue, PatchIndex, PatchOrigin, PatchResult,
+    apply_patches, compose_patches,
 };
 pub use config_control::{ConfigRevision, EntryConfigSnapshot};
 pub use error::{ConfigProjectionError, LoaderError};

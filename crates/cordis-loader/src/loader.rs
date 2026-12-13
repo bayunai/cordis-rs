@@ -82,6 +82,12 @@ pub enum LoaderControlError {
     },
     #[error("配置来源已在 Loader 外修改；请先 reload: {source_id}")]
     ConfigConflict { source_id: String },
+    #[error("配置提交失败：{original}；旧配置重新协调失败：{recovery}")]
+    ConfigRecoveryFailed {
+        #[source]
+        original: Box<LoaderControlError>,
+        recovery: Box<LoaderControlError>,
+    },
     #[error("配置来源失败: {source}")]
     Source { source: crate::SourceError },
     #[error("运行时已生效，但未能写回配置来源 {source_id}: {message}")]

@@ -1,7 +1,7 @@
 //! 启动、读取和编辑共享分层快照。发布前检查文件版本，失败恢复只覆盖本次写入。
 
 use crate::{
-    ConfigEditorConfig,
+    ConfigEditorConfig, EditLayer,
     patch_file::{PatchFileDocument, file_task, read_source},
     user_patch::{
         UserPatchDocument, UserPatchEdit, UserPatchStore, encode_document, parse_user, write_source,
@@ -36,7 +36,7 @@ pub async fn prepare_root_include(
         .map_err(layer_error)?
         .map_err(|source| LoaderControlError::Source { source })?;
     let edit = UserPatchStore::new(&config.user_patch_path)
-        .begin_edit()
+        .lock_sources(Some(config.home_patch_path.clone()))
         .await
         .map_err(layer_error)?;
     let snapshot =
@@ -57,13 +57,15 @@ struct SourceVersion {
     text: Option<String>,
 }
 
-/// 同一编辑事务的原始输入。候选配置只替换 user，其他层与版本共享。
+/// 同一编辑事务的原始输入。候选配置只替换选中的覆盖层，其他层与版本共享。
 pub(crate) struct LayerSnapshot {
-    deploy: Arc<[EntryPatch]>,
-    home: Arc<[EntryPatch]>,
+    pub(super) deploy: Arc<[EntryPatch]>,
+    pub(super) home: Arc<[EntryPatch]>,
     pub user: UserPatchDocument,
     versions: Arc<[SourceVersion]>,
+    home_source: Arc<SourceVersion>,
     original_user: Arc<Option<String>>,
+    pub(super) home_text: Option<Arc<str>>,
 }
 
 impl LayerSnapshot {
@@ -86,7 +88,12 @@ impl LayerSnapshot {
             for path in paths {
                 deploy.extend(read(path)?);
             }
-            let home = read(home)?;
+            let home_text = read_source(&home)?;
+            let home_source = Arc::new(SourceVersion {
+                path: home,
+                text: home_text,
+            });
+            let home = PatchFileDocument::parse(&home_source.path, &home_source.text)?.patches;
             let text = read_source(&user_path)?;
             let user = parse_user(&user_path, &text)?;
 
@@ -95,7 +102,9 @@ impl LayerSnapshot {
                 home: home.into(),
                 user,
                 versions: versions.into(),
+                home_source,
                 original_user: Arc::new(text),
+                home_text: None,
             })
         })
         .await
@@ -107,7 +116,9 @@ impl LayerSnapshot {
             deploy: self.deploy.clone(),
             home: self.home.clone(),
             versions: self.versions.clone(),
+            home_source: self.home_source.clone(),
             original_user: self.original_user.clone(),
+            home_text: None,
             user,
         }
     }
@@ -125,39 +136,73 @@ impl LayerSnapshot {
         self.ordered(self.user.to_entry_patches())
     }
 
-    pub fn deploy_tree(&self) -> Result<ExtensionsConfig, LoaderControlError> {
-        ExtensionsConfig::from_patches(&self.deploy)
+    pub fn compose(&self) -> Result<cordis_loader::PatchResult, LoaderControlError> {
+        ExtensionsConfig::compose_patches(&self.patches())
             .map_err(|source| LoaderControlError::Source { source })
     }
 
-    pub fn inherited_tree(&self) -> Result<ExtensionsConfig, LoaderControlError> {
-        ExtensionsConfig::from_patches(&self.ordered(Vec::new()))
+    pub fn inherited_tree(
+        &self,
+        target: EditLayer,
+    ) -> Result<ExtensionsConfig, LoaderControlError> {
+        let below = match target {
+            EditLayer::User => self.deploy.to_vec(),
+            EditLayer::Home => self
+                .deploy
+                .iter()
+                .cloned()
+                .chain(self.user.to_entry_patches())
+                .collect(),
+        };
+        ExtensionsConfig::from_patches(&below)
             .map_err(|source| LoaderControlError::Source { source })
     }
 
     pub fn effective_tree(&self) -> Result<ExtensionsConfig, LoaderControlError> {
-        ExtensionsConfig::from_patches(&self.patches())
-            .map_err(|source| LoaderControlError::Source { source })
+        Ok(self.compose()?.config)
     }
 
-    /// 在持有 user 文件锁的同一阻塞任务中比对来源，绝不重新解析或合成候选。
-    pub async fn publish(&self, edit: &UserPatchEdit) -> Result<PublishedUser, LoaderControlError> {
+    pub(super) fn original_home(&self) -> Result<&str, LoaderControlError> {
+        self.home_source
+            .text
+            .as_deref()
+            .ok_or_else(|| layer_error("缺少 Home 覆盖原文".into()))
+    }
+
+    /// 在两层编辑锁内核对全部来源，发布时只修改选中的文件。
+    pub async fn publish(
+        &self,
+        edit: &UserPatchEdit,
+    ) -> Result<PublishedPatch, LoaderControlError> {
         let versions = self.versions.clone();
+        let home = self.home_source.clone();
         let user = self.user.clone();
-        let original = self.original_user.clone();
+        let original_user = self.original_user.clone();
+        let home_text = self.home_text.clone();
         let result = edit
-            .transaction(move |path| {
-                let text = encode_document(&user)?;
-                for version in versions.iter() {
+            .transaction(move |user_path| {
+                let (path, original, text) = match home_text {
+                    Some(text) => (home.path.clone(), home.text.clone(), Some(text.to_string())),
+                    None => (
+                        user_path.clone(),
+                        original_user.as_ref().clone(),
+                        encode_document(&user)?,
+                    ),
+                };
+                for version in versions.iter().chain([home.as_ref()]) {
                     if read_source(&version.path)? != version.text {
                         return Ok(Err(version.path.clone()));
                     }
                 }
-                if read_source(&path)? != *original {
-                    return Ok(Err(path));
+                if read_source(&user_path)? != *original_user {
+                    return Ok(Err(user_path));
                 }
                 write_source(&path, text.as_deref())?;
-                Ok(Ok(PublishedUser { original, text }))
+                Ok(Ok(PublishedPatch {
+                    path,
+                    original,
+                    text,
+                }))
             })
             .await
             .map_err(layer_error)?;
@@ -167,19 +212,19 @@ impl LayerSnapshot {
     }
 }
 
-/// 仅恢复本次发布的文件；外部写入不能被失败处理覆盖。
-pub(crate) struct PublishedUser {
-    original: Arc<Option<String>>,
+pub(crate) struct PublishedPatch {
+    path: PathBuf,
+    original: Option<String>,
     text: Option<String>,
 }
 
-impl PublishedUser {
+impl PublishedPatch {
     pub async fn restore(self, edit: &UserPatchEdit) -> Result<(), String> {
-        edit.transaction(move |path| {
-            if read_source(&path)? != self.text {
-                return Err("user 文件在提交后已被外部修改".into());
+        edit.transaction(move |_| {
+            if read_source(&self.path)? != self.text {
+                return Err(format!("提交后文件已被外部修改：{}", self.path.display()));
             }
-            write_source(&path, self.original.as_deref())
+            write_source(&self.path, self.original.as_deref())
         })
         .await
     }

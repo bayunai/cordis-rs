@@ -36,8 +36,9 @@ pub struct EntryConfigView {
     pub factory: String,
     /// 用于表单展示的安全投影；最终校验仍由 Rust 类型和 prepare 完成。
     pub schema: serde_json::Value,
-    /// 去除 user 后的继承 **raw**（输入 Schema 脱敏）；Unset 恢复源。
+    /// 写入层以下的继承 **raw**（输入 Schema 脱敏）；Unset 恢复源。
     pub base: toml::Value,
+    pub edit_layer: Option<cordis_plugin_config_editor::EditLayer>,
     /// 对 raw 继承的类型投影（含 Serde 默认，序列化 Schema 脱敏）；解析失败为 `None`。
     pub inherited: Option<serde_json::Value>,
     /// 本机 user 整表覆盖（已脱敏）；无覆盖时为 `None`。
@@ -91,6 +92,7 @@ pub(crate) fn view_from_layers(
         factory: layers.factory.clone(),
         schema,
         base,
+        edit_layer: layers.edit_layer,
         inherited,
         user,
         config,

@@ -355,13 +355,14 @@ async fn failed_and_pending_instances_can_be_fixed_and_failure_invalidates_revis
                 .entry("include:one")
                 .unwrap()
                 .state,
-            Some(FiberState::Failed)
+            Some(FiberState::Active)
         );
-        let failed = h.settings.describe("include:one").await.unwrap();
-        assert_eq!(failed.config["address"].as_str(), Some("ok"));
-        assert_ne!(failed.revision, after.revision);
+        let restored = h.settings.describe("include:one").await.unwrap();
+        assert!(restored.value.is_some());
+        assert_eq!(restored.config["address"].as_str(), Some("ok"));
+        assert_ne!(restored.revision, after.revision);
         h.settings
-            .mutate("include:one", failed.revision, vec![set("address", "ok")])
+            .mutate("include:one", restored.revision, vec![set("address", "ok")])
             .await
             .unwrap();
         h.runtime.shutdown().await.unwrap();
@@ -385,7 +386,7 @@ async fn enabling_a_failing_plugin_reports_error_and_preserves_user_and_declarat
             .entry("include:one")
             .unwrap()
             .state,
-        Some(FiberState::Failed)
+        None
     );
     let tree = h.loader.subtree("include").unwrap();
     assert!(tree.entries().unwrap().extensions[0].disabled);

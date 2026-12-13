@@ -129,7 +129,7 @@ pub struct UserPatchEdit {
 struct HeldEdit {
     _process: tokio::sync::OwnedMutexGuard<()>,
     // 关闭文件释放 OS 锁；不显式 unlock，确保最后一个在途操作结算后才释放。
-    _file: fs::File,
+    _files: Vec<fs::File>,
 }
 
 impl UserPatchEdit {
@@ -179,16 +179,53 @@ impl UserPatchStore {
     }
 
     pub async fn begin_edit(&self) -> Result<UserPatchEdit, String> {
+        self.lock_sources(None).await
+    }
+
+    pub(crate) async fn lock_sources(
+        &self,
+        home: Option<PathBuf>,
+    ) -> Result<UserPatchEdit, String> {
         let guard = self.lock.clone().lock_owned().await;
         let path = self.path.clone();
         file_task(move || {
             // 阻塞等待 OS 锁不占用 Tokio 工作线程；调用者取消后结果自动释放。
-            let file = acquire_file_lock(&path)?;
+            let mut paths = vec![path.clone()];
+            if let Some(home) = home {
+                paths.push(home);
+                for source in &mut paths {
+                    let parent = ensure_parent(source)?
+                        .canonicalize()
+                        .map_err(|error| error.to_string())?;
+                    *source = parent.join(source.file_name().ok_or("配置路径没有文件名")?);
+                }
+                paths.sort();
+                if paths[0] == paths[1] {
+                    return Err("User 与 Home 必须使用不同文件".into());
+                }
+            }
+            let files = paths
+                .iter()
+                .map(|source| open_lock(source))
+                .collect::<Result<Vec<_>, _>>()?;
+            #[cfg(unix)]
+            if let [first, second] = files.as_slice() {
+                use std::os::unix::fs::MetadataExt;
+                let a = first.metadata().map_err(|error| error.to_string())?;
+                let b = second.metadata().map_err(|error| error.to_string())?;
+                if a.dev() == b.dev() && a.ino() == b.ino() {
+                    return Err("User 与 Home 指向同一个锁文件".into());
+                }
+            }
+            for file in &files {
+                file.lock()
+                    .map_err(|error| format!("无法锁定 patch：{error}"))?;
+            }
             Ok(UserPatchEdit {
                 path,
                 held: Arc::new(HeldEdit {
                     _process: guard,
-                    _file: file,
+                    _files: files,
                 }),
             })
         })
@@ -214,7 +251,7 @@ fn ensure_parent(path: &Path) -> Result<&Path, String> {
     Ok(parent)
 }
 
-fn acquire_file_lock(path: &Path) -> Result<fs::File, String> {
+fn open_lock(path: &Path) -> Result<fs::File, String> {
     let parent = ensure_parent(path)?;
     let name = path
         .file_name()
@@ -255,8 +292,6 @@ fn acquire_file_lock(path: &Path) -> Result<fs::File, String> {
             return Err("user patch 锁文件在打开期间被替换".into());
         }
     }
-    file.lock()
-        .map_err(|error| format!("无法锁定 user patch：{error}"))?;
     Ok(file)
 }
 
@@ -551,7 +586,8 @@ id = "demo"
         let Some(path) = std::env::var_os("CORDIS_USER_LOCK_TEST_PATH") else {
             return;
         };
-        let _lock = acquire_file_lock(Path::new(&path)).unwrap();
+        let _lock = open_lock(Path::new(&path)).unwrap();
+        _lock.lock().unwrap();
         use std::io::Read;
         println!("user-lock-acquired");
         std::io::stdout().flush().unwrap();
@@ -607,7 +643,7 @@ id = "demo"
         let victim = dir.path().join("victim");
         fs::write(&victim, "preserve").unwrap();
         std::os::unix::fs::symlink(&victim, dir.path().join(".user.toml.lock")).unwrap();
-        assert!(acquire_file_lock(&dir.path().join("user.toml")).is_err());
+        assert!(open_lock(&dir.path().join("user.toml")).is_err());
         assert_eq!(fs::read_to_string(victim).unwrap(), "preserve");
     }
 

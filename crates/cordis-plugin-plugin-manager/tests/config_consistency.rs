@@ -418,3 +418,119 @@ async fn inherited_projection_execution_faults_are_not_absent_values() {
         runtime.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn home_config_tracks_inheritance_and_resets_all_matching_overrides() {
+    use cordis_plugin_config_editor::EditLayer;
+    for home in [
+        "# shared\nversion=1\n[[patches]]\nid='one'\nconfig={message='first'}\n[[patches]]\nid='one'\nconfig={message='last'}\ndisabled=true\n",
+        "# shared\nversion=1\npatches=[{id='one',config={message='first'}},{id='one',config={message='last'},disabled=true}]\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path());
+        write_deploy(
+            &cfg.deploy_patch_paths[0],
+            EntryOptions::new("one", "public").with_config(toml::toml! {message="deploy"}.into()),
+        );
+        let user = "version=1\n[[patches]]\nid='one'\nconfig={message='user'}\n";
+        std::fs::write(&cfg.user_patch_path, user).unwrap();
+        std::fs::write(&cfg.home_patch_path, home).unwrap();
+        let (runtime, _fibers) = mount(&cfg, &dir.path().join("cordis.toml")).await;
+        let settings = runtime.root().get(SETTINGS).unwrap();
+        let before = settings.describe("include:one").await.unwrap();
+        assert_eq!(before.edit_layer, Some(EditLayer::Home));
+        assert_eq!(before.base["message"].as_str(), Some("user"));
+        let after = settings
+            .mutate(
+                "include:one",
+                before.revision,
+                vec![ConfigOperation::Set {
+                    path: vec!["message".into()],
+                    value: "updated".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(after.config["message"].as_str(), Some("updated"));
+        let reset = settings
+            .mutate(
+                "include:one",
+                after.revision,
+                vec![ConfigOperation::Unset {
+                    path: vec!["message".into()],
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(reset.edit_layer, Some(EditLayer::User));
+        assert_eq!(reset.config["message"].as_str(), Some("user"));
+        let rows = PatchFileDocument::load(&cfg.home_patch_path)
+            .await
+            .unwrap()
+            .patches;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].disabled, Some(true));
+        assert!(rows[0].config.is_none());
+        runtime
+            .root()
+            .get(CONFIG_EDITOR)
+            .unwrap()
+            .set_enabled("include:one", true)
+            .await
+            .unwrap();
+        assert!(
+            PatchFileDocument::load(&cfg.home_patch_path)
+                .await
+                .unwrap()
+                .patches
+                .is_empty()
+        );
+        assert!(
+            std::fs::read_to_string(&cfg.home_patch_path)
+                .unwrap()
+                .contains("# shared")
+        );
+        assert_eq!(std::fs::read_to_string(&cfg.user_patch_path).unwrap(), user);
+        runtime.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn home_owned_config_does_not_capture_enablement() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    write_deploy(
+        &cfg.deploy_patch_paths[0],
+        EntryOptions::new("one", "public").with_config(toml::toml! {message="deploy"}.into()),
+    );
+    let home = "version=1\n[[patches]]\nid='one'\n[patches.config]\nmessage='home'\n";
+    std::fs::write(&cfg.home_patch_path, home).unwrap();
+    let (runtime, _fibers) = mount(&cfg, &dir.path().join("cordis.toml")).await;
+    let editor = runtime.root().get(CONFIG_EDITOR).unwrap();
+    editor.set_enabled("include:one", false).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&cfg.home_patch_path).unwrap(), home);
+    let user = UserPatchStore::new(&cfg.user_patch_path)
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(user.disabled_for("one"), Some(true));
+    assert!(user.config_for("one").is_none());
+    let before = editor.layers("include:one").await.unwrap();
+    let after = editor
+        .edit(
+            "include:one",
+            before.revision,
+            toml::toml! {message="new"}.into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after.effective["message"].as_str(), Some("new"));
+    assert_eq!(
+        UserPatchStore::new(&cfg.user_patch_path)
+            .load()
+            .await
+            .unwrap(),
+        user
+    );
+    runtime.shutdown().await.unwrap();
+}

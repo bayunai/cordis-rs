@@ -9,9 +9,9 @@
 
 | 做 | 不做 |
 | --- | --- |
-| `layers`：raw `base`=deploy∘home / 可选 `inherited` 投影 / user / effective；含 `editability` | Schema 表单投影、秘密脱敏 |
+| `layers`：raw `base`=写入层下方的配置 / 可选 `inherited` 投影 / user / effective；含 `editability` | Schema 表单投影、秘密脱敏 |
 | `managed_entries`：同事务目录 + 编辑能力（deploy 只 compose 一次） | |
-| `edit` / `set_enabled`：只写 user patch 并全量 reconcile | 写空根、deploy、home |
+| `edit` / `set_enabled`：按字段来源写回并全量 reconcile | 写空根、deploy |
 | **唯一** `include_root`（Settings / PluginManager 读取，不另存） | 页面组件、HTTP、鉴权 |
 | `read` / `commit_source`：受信任整表（运维） | 用户偏好文档（非 Entry Config） |
 
@@ -53,7 +53,7 @@ deploy / home 与 user 的 TOML 解析错误共用安全诊断：仅返回文件
 合并为一行，同时保留另一字段的有效覆盖，其他 ID 不变。
 
 `edit` / `set_enabled` 必须报告本次生命周期失败，不将 Failed 条目视为编辑成功。
-失败后恢复此前 user 文档；恢复失败会同时报告，不能宣称持久化已恢复。
+提交失败先恢复目标文件原文，再用原 Include 声明重新协调。若重新协调也失败，`ConfigRecoveryFailed` 同时携带两次错误。
 Loader 保留可能已经发生的局部生命周期结果，不回滚业务副作用，但不提交完整候选声明、来源版本或待提交热值。
 
 初次业务声明由启动入口调用 `prepare_root_include` 组合，随根 Include 的 `patches` 一起挂载。
@@ -61,14 +61,14 @@ Include 初始化保留 Failed 条目供修复；普通业务生命周期失败�
 ConfigEditor 挂载只注册服务，不读取配置、不协调或重试业务条目。
 非法配置文件、未知 Factory 与预检错误仍明确阻止相应准备/加载操作，不伪装成业务启动成功。
 
-user 文件通过同目录唯一临时文件独占创建并原子替换；只清理本次拥有的临时文件。
+目标文件通过同目录唯一临时文件独占创建并原子替换；只清理本次拥有的临时文件。
 Unix 文件创建权限为 `0600`，新建目录为 `0700`，不修改已有父目录权限。
 
 所有文件读取、解析与完整写入事务在 `spawn_blocking` 中执行。`PatchFileDocument::load`
 及 `load_ordered_patches` 是异步接口，调用方必须 `.await`；不保留同步入口。
-已接受的 user 写入即使调用方取消等待，也会持有存储锁直至结算。
+已接受的配置写入即使调用方取消等待，也会持有存储锁直至结算。
 
-完整编辑在同目录持久锁锚点 `.<user文件名>.lock` 上持有 OS 排他锁，跨 Store、Loader 和
+完整编辑按路径顺序在 user 和 home 的同目录持久锁锚点 `.<文件名>.lock` 上持有 OS 排他锁，跨 Store、Loader 和
 进程串行，覆盖读取、校验、写回、协调与失败恢复。锁锚点不会删除，不是备份；进程退出后
 OS 自动释放锁。锁等待也在阻塞任务内，不阻塞异步工作线程，不用 PID 猜测清理“陈旧锁”。
 `UserPatchStore::begin_edit()` 返回 `UserPatchEdit`，多步读改写必须使用同一 guard；
@@ -80,7 +80,7 @@ OS 自动释放锁。锁等待也在阻塞任务内，不阻塞异步工作线�
 读取 user 层可能创建私有目录和锁锚点，但不创建缺失的 user 配置文件。
 
 分层读取和编辑使用 Loader 的 `config_transaction`，在同一 Loader 内与直接 CRUD、
-配置提交、reload 串行。revision 检查、user 写入、Include 协调及失败恢复位于同一事务，
+配置提交、reload 串行。revision 检查、目标文件写入、Include 协调及失败恢复位于同一事务，
 不再依赖编辑器私有锁；`ConfigEditorConfig` 已删除无效的 `config_dir` 参数。
 
 浏览器安全描述与字段操作由 [`cordis-plugin-settings`](../cordis-plugin-settings) 提供。

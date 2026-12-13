@@ -6,6 +6,7 @@ use super::{
 use crate::{LoaderError, SourceError, SourceErrorKind};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// id 是所属 EntryTree 内的单段 ID；insert 无 id 表示向树根插入，有 id 则必须指向 Group。
 /// 非插入 patch 只能覆盖已有条目字段，name 仅作 Factory 身份校验。
@@ -34,10 +35,114 @@ pub struct EntryPatch {
     pub isolate: Option<IsolateConfig>,
 }
 
+/// 来源序号从零开始，指向本次组合的完整有序补丁列表。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatchOrigin {
+    Source,
+    Insert(usize),
+    /// 字段覆盖，或由替换 Group 的 config 重新声明的子条目。
+    Override(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EntryField {
+    Config,
+    Disabled,
+    Group,
+    Inject,
+    Isolate,
+}
+
+#[derive(Clone, Debug)]
+struct EntryOrigin {
+    declaration: PatchOrigin,
+    overrides: BTreeMap<EntryField, PatchOrigin>,
+}
+
+/// 条目声明与最终字段归属，索引不保存配置值。
+#[derive(Clone, Debug)]
+pub struct PatchIndex {
+    entries: BTreeMap<String, EntryOrigin>,
+}
+
+impl PatchIndex {
+    pub fn declaration(&self, id: &str) -> Option<PatchOrigin> {
+        self.entries.get(id).map(|entry| entry.declaration)
+    }
+
+    /// 未单独覆盖的字段归属条目声明；条目不存在时返回 None。
+    pub fn field(&self, id: &str, field: EntryField) -> Option<PatchOrigin> {
+        let entry = self.entries.get(id)?;
+        Some(
+            entry
+                .overrides
+                .get(&field)
+                .copied()
+                .unwrap_or(entry.declaration),
+        )
+    }
+
+    /// Group 整表替换时先注销原子树，再登记新子树，包括复用 ID 的条目。
+    fn index_subtree(
+        &mut self,
+        entries: &[EntryOptions],
+        origin: Option<PatchOrigin>,
+    ) -> Result<(), LoaderError> {
+        for entry in entries {
+            if let Some(declaration) = origin {
+                self.entries.insert(
+                    entry.id.clone(),
+                    EntryOrigin {
+                        declaration,
+                        overrides: BTreeMap::new(),
+                    },
+                );
+            } else {
+                self.entries.remove(&entry.id);
+            }
+            if entry.group {
+                self.index_subtree(&entry.children()?, origin)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_fields(&mut self, id: &str, patch: &EntryPatch, position: usize) {
+        let entry = self
+            .entries
+            .get_mut(id)
+            .expect("validated entry missing from patch index");
+        for (field, present) in [
+            (EntryField::Config, patch.config.is_some()),
+            (EntryField::Disabled, patch.disabled.is_some()),
+            (EntryField::Group, patch.group.is_some()),
+            (EntryField::Inject, patch.inject.is_some()),
+            (EntryField::Isolate, patch.isolate.is_some()),
+        ] {
+            if present {
+                entry
+                    .overrides
+                    .insert(field, PatchOrigin::Override(position));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PatchResult {
+    pub config: ExtensionsConfig,
+    pub index: PatchIndex,
+}
+
 impl ExtensionsConfig {
     /// 在空根上依次应用声明式补丁。
     pub fn from_patches(patches: &[EntryPatch]) -> Result<Self, SourceError> {
-        apply_patches(
+        Ok(Self::compose_patches(patches)?.config)
+    }
+
+    /// 在空根上应用声明式补丁并记录每个条目和字段的有效来源。
+    pub fn compose_patches(patches: &[EntryPatch]) -> Result<PatchResult, SourceError> {
+        compose_patches(
             &Self {
                 version: CONFIG_VERSION,
                 extensions: Vec::new(),
@@ -56,9 +161,23 @@ pub fn apply_patches(
     config: &ExtensionsConfig,
     patches: &[EntryPatch],
 ) -> Result<ExtensionsConfig, SourceError> {
+    Ok(compose_patches(config, patches)?.config)
+}
+
+/// 一次组合同时生成声明树和来源索引。每一步都校验，失败时不会发布部分结果。
+pub fn compose_patches(
+    config: &ExtensionsConfig,
+    patches: &[EntryPatch],
+) -> Result<PatchResult, SourceError> {
     config.validate_structure()?;
+    let mut index = PatchIndex {
+        entries: BTreeMap::new(),
+    };
+    index
+        .index_subtree(&config.extensions, Some(PatchOrigin::Source))
+        .map_err(super::validate::structure_error)?;
     let mut next = config.clone();
-    for patch in patches {
+    for (position, patch) in patches.iter().enumerate() {
         if let Some(insert) = &patch.insert {
             if patch.config.is_some()
                 || patch.disabled.is_some()
@@ -84,6 +203,9 @@ pub fn apply_patches(
             {
                 return Err(invalid("插入 patch 的目标 Group 不存在或无效"));
             }
+            index
+                .index_subtree(insert, Some(PatchOrigin::Insert(position)))
+                .map_err(super::validate::structure_error)?;
         } else {
             let path = patch
                 .id
@@ -99,6 +221,9 @@ pub fn apply_patches(
                         message: "patch 的 Factory 名称与目标不一致".into(),
                     });
                 }
+                if patch.config.is_some() && entry.group {
+                    index.index_subtree(&entry.children()?, None)?;
+                }
                 EntryUpdate {
                     config: patch.config.clone(),
                     disabled: patch.disabled,
@@ -109,6 +234,11 @@ pub fn apply_patches(
                 if let Some(group) = patch.group {
                     entry.group = group;
                 }
+                if patch.config.is_some() && entry.group {
+                    index
+                        .index_subtree(&entry.children()?, Some(PatchOrigin::Override(position)))?;
+                }
+                index.record_fields(path, patch, position);
                 Ok(())
             })
             .map_err(super::validate::structure_error)?;
@@ -118,5 +248,8 @@ pub fn apply_patches(
         }
         next.validate_structure()?;
     }
-    Ok(next)
+    Ok(PatchResult {
+        config: next,
+        index,
+    })
 }

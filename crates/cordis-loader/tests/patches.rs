@@ -176,3 +176,104 @@ fn from_patches_preserves_group_lookup_and_replaces_the_entire_table() {
     assert!(config.find_entry("missing").unwrap().is_none());
     assert!(config.find_entry("outer:one").is_err());
 }
+
+#[test]
+fn origins_track_declarations_and_last_explicit_field_writes() {
+    use cordis_loader::{EntryField, InjectConfig, PatchOrigin, compose_patches};
+    let base = document(vec![entry("source", 1)]);
+    let patches = [
+        EntryPatch {
+            insert: Some(vec![entry("one", 2)]),
+            ..Default::default()
+        },
+        EntryPatch {
+            id: Some("one".into()),
+            disabled: Some(true),
+            config: Some(toml::toml! { value = 4 }.into()),
+            ..Default::default()
+        },
+        EntryPatch {
+            id: Some("one".into()),
+            disabled: Some(false),
+            inject: Some(InjectConfig::List(vec![])),
+            ..Default::default()
+        },
+        EntryPatch {
+            id: Some("source".into()),
+            isolate: Some(Default::default()),
+            ..Default::default()
+        },
+    ];
+    let result = compose_patches(&base, &patches).unwrap();
+    assert_eq!(result.config, apply_patches(&base, &patches).unwrap());
+    let index = result.index;
+    assert_eq!(index.declaration("source"), Some(PatchOrigin::Source));
+    assert_eq!(
+        index.field("source", EntryField::Isolate),
+        Some(PatchOrigin::Override(3))
+    );
+    assert_eq!(index.declaration("one"), Some(PatchOrigin::Insert(0)));
+    assert_eq!(
+        index.field("one", EntryField::Group),
+        Some(PatchOrigin::Insert(0))
+    );
+    assert_eq!(
+        index.field("one", EntryField::Config),
+        Some(PatchOrigin::Override(1))
+    );
+    assert_eq!(
+        index.field("one", EntryField::Disabled),
+        Some(PatchOrigin::Override(2))
+    );
+    assert_eq!(
+        index.field("one", EntryField::Inject),
+        Some(PatchOrigin::Override(2))
+    );
+    assert_eq!(index.field("missing", EntryField::Config), None);
+}
+
+#[test]
+fn group_replacement_resets_descendant_origins_even_for_reused_ids() {
+    use cordis_loader::{EntryField, PatchOrigin};
+    let original = EntryOptions::group(
+        "root",
+        vec![EntryOptions::group("inner", vec![entry("old", 1), entry("reused", 2)]).unwrap()],
+    )
+    .unwrap();
+    let result = ExtensionsConfig::compose_patches(&[
+        EntryPatch {
+            insert: Some(vec![original]),
+            ..Default::default()
+        },
+        EntryPatch {
+            id: Some("reused".into()),
+            disabled: Some(true),
+            ..Default::default()
+        },
+        EntryPatch {
+            id: Some("root".into()),
+            config: Some(toml::Value::try_from(vec![entry("reused", 3)]).unwrap()),
+            ..Default::default()
+        },
+        EntryPatch {
+            id: Some("root".into()),
+            insert: Some(vec![entry("extra", 4)]),
+            ..Default::default()
+        },
+    ])
+    .unwrap();
+    let index = result.index;
+    assert_eq!(index.declaration("inner"), None);
+    assert_eq!(index.declaration("old"), None);
+    assert_eq!(index.declaration("root"), Some(PatchOrigin::Insert(0)));
+    assert_eq!(
+        index.field("root", EntryField::Config),
+        Some(PatchOrigin::Override(2))
+    );
+    assert_eq!(index.declaration("reused"), Some(PatchOrigin::Override(2)));
+    assert_eq!(
+        index.field("reused", EntryField::Disabled),
+        Some(PatchOrigin::Override(2))
+    );
+    assert_eq!(index.declaration("extra"), Some(PatchOrigin::Insert(3)));
+}

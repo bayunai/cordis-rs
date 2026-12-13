@@ -2,7 +2,7 @@
 
 根 Include 下的 Entry **库存与启停**门面。对照 DeepSeek `@deepseek-ai/dsh-plugin-manager` 的 `listPlugins` / `setPluginEnabled` 角色；不做 pnpm、bundle 安装或 HTTP。
 
-启停写回委托 [`cordis-plugin-config-editor`](../cordis-plugin-config-editor) 的 user 层。分层见 [配置控制面拆分](../../docs/config-surface.md)。
+启停写回委托 [`cordis-plugin-config-editor`](../cordis-plugin-config-editor) 选择的覆盖层。分层见 [配置控制面拆分](../../docs/config-surface.md)。
 
 ## 职责
 

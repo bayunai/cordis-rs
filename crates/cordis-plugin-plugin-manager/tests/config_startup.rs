@@ -27,8 +27,12 @@ struct Input {
     fail: bool,
 }
 
-struct Factory(Arc<AtomicUsize>);
+struct Factory {
+    applies: Arc<AtomicUsize>,
+    fail_after: Option<usize>,
+}
 struct Instance {
+    fail_after: Option<usize>,
     fail: bool,
     applies: Arc<AtomicUsize>,
 }
@@ -41,10 +45,12 @@ impl ExtensionFactory for Factory {
     }
 
     fn prepare(&self, config: Input) -> Result<PreparedExtension, LoaderError> {
-        let applies = self.0.clone();
+        let applies = self.applies.clone();
+        let fail_after = self.fail_after;
         Ok(PreparedExtension::ordinary(move || {
             Ok(Arc::new(Instance {
                 fail: config.fail,
+                fail_after,
                 applies,
             }))
         }))
@@ -54,8 +60,8 @@ impl ExtensionFactory for Factory {
 #[async_trait]
 impl Plugin for Instance {
     async fn apply(&self, _: &Context) -> Result<(), CoreError> {
-        self.applies.fetch_add(1, Ordering::SeqCst);
-        if self.fail {
+        let prior = self.applies.fetch_add(1, Ordering::SeqCst);
+        if self.fail || self.fail_after.is_some_and(|limit| prior >= limit) {
             return Err(CoreError::PluginApply("controlled business failure".into()));
         }
         Ok(())
@@ -90,11 +96,22 @@ fn write_config(dir: &std::path::Path) -> ConfigEditorConfig {
 }
 
 async fn mount_loader(runtime: &Runtime, applies: Arc<AtomicUsize>) -> Fiber {
+    mount_with_factory(
+        runtime,
+        Factory {
+            applies,
+            fail_after: None,
+        },
+    )
+    .await
+}
+
+async fn mount_with_factory(runtime: &Runtime, factory: Factory) -> Fiber {
     let mut catalog = ExtensionCatalog::new();
     catalog
         .register(
             &cordis_core::PluginDefinition::named("startup.business"),
-            Factory(applies),
+            factory,
         )
         .unwrap();
     catalog
@@ -279,5 +296,94 @@ async fn mounting_editor_does_not_apply_deploy_business_entries() {
             .is_err()
     );
     assert_eq!(applies.load(Ordering::SeqCst), 0);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_home_edit_restores_file_and_active_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path());
+    let home = "# shared override\nversion=1\n[[patches]]\nid='broken'\nconfig={fail=false}\n";
+    std::fs::write(&config.home_patch_path, home).unwrap();
+    let runtime = Runtime::new().unwrap();
+    let _loader_fiber = mount_loader(&runtime, Arc::new(AtomicUsize::new(0))).await;
+    let loader = runtime.root().get(LOADER).unwrap();
+    let entry = prepare_root_include(dir.path().join("cordis.toml"), &config)
+        .await
+        .unwrap();
+    loader.create(entry, None, None).await.unwrap();
+    let _controls = mount_controls(&runtime, config.clone()).await;
+    let settings = runtime.root().get(SETTINGS).unwrap();
+    let view = settings.describe("include:broken").await.unwrap();
+    assert_eq!(
+        view.edit_layer,
+        Some(cordis_plugin_settings::EditLayer::Home)
+    );
+    let error = settings
+        .mutate(
+            "include:broken",
+            view.revision,
+            vec![ConfigOperation::Unset {
+                path: vec!["fail".into()],
+            }],
+        )
+        .await
+        .unwrap_err();
+    assert!(!matches!(
+        error,
+        cordis_loader::LoaderControlError::ConfigRecoveryFailed { .. }
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&config.home_patch_path).unwrap(),
+        home
+    );
+    assert!(!config.user_patch_path.exists());
+    let restored = settings.describe("include:broken").await.unwrap();
+    assert_ne!(restored.revision, view.revision);
+    assert_eq!(restored.value.unwrap()["fail"], false);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn failure_to_reactivate_original_is_reported_alongside_rejected_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path());
+    let runtime = Runtime::new().unwrap();
+    let _loader = mount_with_factory(
+        &runtime,
+        Factory {
+            applies: Arc::new(AtomicUsize::new(0)),
+            fail_after: Some(2),
+        },
+    )
+    .await;
+    let loader = runtime.root().get(LOADER).unwrap();
+    let entry = prepare_root_include(dir.path().join("cordis.toml"), &config)
+        .await
+        .unwrap();
+    loader.create(entry, None, None).await.unwrap();
+    let _controls = mount_controls(&runtime, config.clone()).await;
+    let settings = runtime.root().get(SETTINGS).unwrap();
+    let before = settings.describe("include:healthy").await.unwrap();
+    assert!(before.value.is_some());
+    let error = settings
+        .mutate(
+            "include:healthy",
+            before.revision,
+            vec![ConfigOperation::Set {
+                path: vec!["fail".into()],
+                value: true.into(),
+            }],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            cordis_loader::LoaderControlError::ConfigRecoveryFailed { .. }
+        ),
+        "{error}"
+    );
+    assert!(!config.user_patch_path.exists());
     runtime.shutdown().await.unwrap();
 }

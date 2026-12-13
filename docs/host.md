@@ -218,7 +218,7 @@ Host 在 Loader（及 Include 根）之后显式挂载
 [`SettingsPlugin`](../crates/cordis-plugin-settings) 与
 [`PluginManagerPlugin`](../crates/cordis-plugin-plugin-manager)。分层见 [配置控制面拆分](config-surface.md)。
 Loader **不**提供 `describe_config` / `mutate_config`；表单只走 `SETTINGS` → config-editor
-**user** 层；库存与启停走 `PLUGIN_MANAGER`（内部仍调 `CONFIG_EDITOR.set_enabled`）。
+选择的覆盖层；库存与启停走 `PLUGIN_MANAGER`（内部仍调 `CONFIG_EDITOR.set_enabled`）。
 运维整表写回走 `CONFIG_EDITOR.commit_source`（其下为 `commit_entry_config`）。
 
 分层启动使用同一个 `ConfigEditorConfig`：先 `prepare_root_include(path, &config).await?`，
@@ -233,11 +233,11 @@ ConfigEditor 的 `apply()` 只注册服务，不执行隐式同步或重试；�
 `settings.describe(path).await` 返回 `EntryConfigView`：完整路径、Factory、管理 Schema、
 脱敏 raw `base`、可选 `inherited`（类型投影）、`user` / `config` / `value`、secrets、
 `editable` / `read_only_reason`、`ConfigRevision`。能描述不代表允许修改。
-`base` = deploy ∘ home **raw**（输入 Schema 脱敏）；`inherited` = Catalog `project` 结果
+`base` = 写入层下方的 **raw**（输入 Schema 脱敏）；`inherited` = Catalog `project` 结果
 （含 Serde 默认，序列化 Schema 脱敏），失败为 `None`，绝不把 raw 冒充解析值。
 `value` 来自 Active 快照。Group 不进 Settings 目录。
 
-`settings.mutate` 只写 user；不可编辑路径返回 `ConfigNotEditable`。
+`settings.mutate` 按字段来源写入 user 或 home；不可编辑路径返回 `ConfigNotEditable`。
 `Unset` 只查 raw `base`：有键则 set 该值，无键则删键——不 bake 展示默认。
 数组下标仍删除元素。管理 UI 标「恢复继承」。
 
@@ -251,19 +251,19 @@ ConfigEditor 的 `apply()` 只注册服务，不执行隐式同步或重试；�
 `ConfigRevisionConflict`。所属树的协调一旦启动，即使生命周期失败，也会让旧令牌失效；
 同树无关条目的修改也会导致保守冲突。重新读取描述后再编辑，不自动重试写操作。
 配置编辑一经提交便由独立任务完成；取消调用方的等待不会取消已接受的编辑或跳过
-user 文档写回。Host 须注入有序 `deploy_patch_paths`、`user_patch_path`、`home_patch_path`；
+目标文档写回。Host 须注入有序 `deploy_patch_paths`、`user_patch_path`、`home_patch_path`；
 相对 Include 路径仅由 Include 的来源上下文解析，不另设编辑器路径基准。
 
 配置编辑经 `Loader::config_transaction` 串行化，同一 Loader 的直接 CRUD、配置提交与
 reload 也使用该准入边界。事务回调只能使用传入的 `ConfigTransaction` 执行受控读写，
 不得递归调用普通变更接口；事务不是业务副作用回滚。取消等待后仍结算，
 `await_idle()` 等待该边界。不同 Loader 实例之间不共享锁。
-跨 Loader / 进程通过 user 文件的 OS 排他锁协调，覆盖完整读改写及失败恢复；锁锚点持久保留。
+跨 Loader / 进程通过按路径排序的 user、home 文件锁协调，覆盖完整读改写及失败恢复；锁锚点持久保留。
 磁盘层与当前 Loader 已加载 patches 不同则拒绝写入；调用方显式 `CONFIG_EDITOR.reload().await`
 刷新后重新读取描述，不自动重试旧表单。文件锁只约束遵守协议的写入者。
 ConfigEditor 的文件读取、解析和写入在完整阻塞任务内执行；patch 文件读取 API 必须 `.await`。
 
-表单路径约定为「先原子写 user，再 reconcile」；校验或应用失败回滚 user 文档。
+表单路径约定为「先原子写入目标层，再 reconcile」；应用失败先恢复原文，再以旧声明重新协调。
 `commit_source` 仍沿用「运行时先应用，再写回来源」并可能产生 `Persist`。操作返回
 错误后应重新读取描述和诊断快照，不能将原来的表单认定为仍然有效。
 

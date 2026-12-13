@@ -1,4 +1,4 @@
-//! Settings 能力：分层表单投影；写回委托 ConfigEditor 的 user 层。
+//! Settings 能力：分层表单投影；写回委托 ConfigEditor 选择的覆盖层。
 
 use crate::form::{self, ConfigOperation, EntryConfigView};
 use async_trait::async_trait;
@@ -22,7 +22,7 @@ pub struct SettingsCatalogEntry {
     pub read_only_reason: Option<ConfigReadOnlyReason>,
 }
 
-/// 管理界面表单投影；提交经 ConfigEditor user 层，不 bake Include path 源文件。
+/// 管理界面表单投影；提交经 ConfigEditor 选择的覆盖层，不 bake Include path 源文件。
 #[derive(Clone)]
 pub struct SettingsService {
     editor: ConfigEditorService,
@@ -62,7 +62,7 @@ impl SettingsService {
         form::view_from_layers(&self.editor.layers(path).await?)
     }
 
-    /// 有序字段编辑；写在 user 覆盖上，`expected` 必须来自最近一次 `describe`。
+    /// 有序字段编辑；按字段来源写回，`expected` 必须来自最近一次 `describe`。
     pub async fn mutate(
         &self,
         path: impl AsRef<str>,
@@ -89,6 +89,7 @@ impl SettingsService {
             schema: layers.schema.clone(),
             resolved_schema: layers.resolved_schema.clone(),
             base: layers.base.clone(),
+            edit_layer: layers.edit_layer,
             inherited: layers.inherited.clone(),
             user: Some(config.clone()),
             effective: config.clone(),

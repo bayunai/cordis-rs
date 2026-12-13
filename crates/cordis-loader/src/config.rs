@@ -5,7 +5,9 @@ mod patch;
 mod validate;
 
 pub use edit::EntryUpdate;
-pub use patch::{EntryPatch, apply_patches};
+pub use patch::{
+    EntryField, EntryPatch, PatchIndex, PatchOrigin, PatchResult, apply_patches, compose_patches,
+};
 
 use crate::error::LoaderError;
 use serde::{Deserialize, Serialize};

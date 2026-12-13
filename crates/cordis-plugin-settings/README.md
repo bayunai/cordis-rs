@@ -1,7 +1,7 @@
 # cordis-plugin-settings
 
 为管理界面投影 Entry 配置的 Schema 表单视图：目录、分层脱敏、可编辑性、字段操作与失效订阅。
-对照 DeepSeek `@deepseek-ai/dsh-settings`：表单投影与安全编辑；写回委托 [`cordis-plugin-config-editor`](../cordis-plugin-config-editor) 的 **user** 层。
+对照 DeepSeek `@deepseek-ai/dsh-settings`：表单投影与安全编辑；写回委托 [`cordis-plugin-config-editor`](../cordis-plugin-config-editor) 选择的覆盖层。
 
 分层见 [配置控制面拆分](../../docs/config-surface.md)。
 
@@ -28,7 +28,7 @@
 
 **能 describe ≠ 允许 mutate。** `editable` 与 ConfigEditor `editability` 同源。
 
-`base` 是 deploy ∘ home 的 **raw TOML**（输入 Schema 脱敏），也是 Unset 恢复源。
+`base` 是 目标层下方的 **raw TOML**（输入 Schema 脱敏），也是 Unset 恢复源。
 `inherited` 是对 raw 的 Catalog **类型投影**（含 Serde 默认，序列化 Schema 脱敏）。仅输入无法独立反序列化时为 `None`；投影 panic、序列化故障、未知 Factory 或 Loader 关闭均明确报错，不退回 raw 混用。
 `value` 是 Active 快照。Unset 有 raw 键则写入该值，无键则删键——不把展示默认写进 user。
 

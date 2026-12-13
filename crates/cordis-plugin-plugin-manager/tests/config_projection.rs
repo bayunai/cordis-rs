@@ -344,7 +344,7 @@ async fn unset_token_restores_deploy_input_key_not_serde_default() {
 }
 
 #[tokio::test]
-async fn inactive_and_failed_instances_do_not_claim_an_applied_value() {
+async fn inactive_entry_has_no_value_and_failed_edit_reactivates_previous_config() {
     let _serial = TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let config = files(dir.path(), true);
@@ -373,9 +373,9 @@ async fn inactive_and_failed_instances_do_not_claim_an_applied_value() {
             .await
             .is_err()
     );
-    let failed = settings.describe("include:one").await.unwrap();
-    assert!(failed.value.is_none());
-    assert_eq!(failed.config["address"].as_str(), Some("ok"));
+    let restored = settings.describe("include:one").await.unwrap();
+    assert_eq!(restored.value.unwrap()["address"], "ok");
+    assert_eq!(restored.config["address"].as_str(), Some("ok"));
     h.runtime.shutdown().await.unwrap();
 }
 

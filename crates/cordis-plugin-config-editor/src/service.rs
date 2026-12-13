@@ -1,4 +1,4 @@
-//! ConfigEditor：user 层持久化与受信任整表读写。
+//! ConfigEditor：按来源持久化与受信任整表读写。
 
 use crate::{
     layers::{
@@ -44,7 +44,7 @@ impl ConfigEditorService {
         self.engine.managed_entries().await
     }
 
-    /// 分层读取：`base`=deploy∘home raw；`inherited`=可选类型投影；含 `editability`。
+    /// 分层读取：`base`=写入层下方的配置 raw；`inherited`=可选类型投影；含 `editability`。
     pub async fn layers(
         &self,
         path: impl AsRef<str>,
@@ -65,20 +65,22 @@ impl ConfigEditorService {
         self.loader.snapshot_entry_config(path).await
     }
 
-    /// 更新 user 覆盖并 reconcile；不写空根或 deploy 文件。
+    /// 按 config 来源更新覆盖并 reconcile；不写空根或 deploy 文件。
     ///
-    /// `config` 为下一份 **effective** 整表；若与 deploy base 相等则清除该条目的 user 覆盖。
-    /// 若 home 盖住导致生效值不等于 `config`，拒绝写入。
+    /// `config` 为下一份 **effective** 整表；与目标层下方的继承值一致时清除覆盖。
+    /// 已有 Home 配置覆盖时写入 Home，其余写入 User。
     pub async fn edit(
         &self,
         path: impl AsRef<str>,
         expected: ConfigRevision,
         config: toml::Value,
     ) -> Result<LayeredEntryConfig, LoaderControlError> {
-        self.engine.edit_user(path.as_ref(), expected, config).await
+        self.engine
+            .edit_config(path.as_ref(), expected, config)
+            .await
     }
 
-    /// 启停写入 user patch 的 `disabled`；与 deploy base 一致时清除该覆盖。
+    /// 启停按 disabled 来源写回；与继承值一致时清除该覆盖。
     pub async fn set_enabled(
         &self,
         path: impl AsRef<str>,
