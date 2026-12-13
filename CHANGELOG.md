@@ -4,6 +4,24 @@
 
 ## Unreleased
 
+## 0.4.0 - 2026-12-13
+
+### 破坏性变更
+
+- 事件并行派发失败类型由 `ParallelDispatchFailed` 重命名为 `EventDispatchFailed`，并携带 `EventMode` 与结构化 `EventListenerError` 列表；`emit` / `parallel` 在监听器返回错误或 panic 时继续执行并按候选顺序聚合，不再在首个监听器错误处立即返回。
+- `EntryPatch` / `EntryUpdate` / `apply_patches` 迁入 `cordis-loader`；`cordis-plugin-include` 仅保留文件编解码与 `IncludeConfig`，删除本地 `patches` 实现。配置编辑与 Include 须改用 Loader 公开类型。
+
+### 新增
+
+- `cordis-loader` 新增 `compose_patches`，生成 `PatchResult` 并记录条目／字段来源（`PatchIndex` / `EntryField` / `PatchOrigin`）。
+- `cordis-plugin-config-editor` 支持 deploy ∘ user ∘ home 三层组合；表单与启停按字段实际来源写入 user 或 home，提交失败可恢复原文并重新协调；新增 `ConfigRecoveryFailed`。
+- `cordis-plugin-settings` / `cordis-plugin-plugin-manager` 委托写回语义对齐 Home 层字段来源。
+
+### 改进与修复
+
+- 事件派发前快照候选监听器；过滤与执行阶段保留嵌套作用域等待关系，已退订或 Scope 已释放的监听器跳过未进入的回调，Waterfall 继续传递。
+- Loader 统一 EntryTree 结构校验、条目查找／插入／删除／移动；`config-editor` 在文件锁下一次读取分层快照并检测外部修改。
+
 ## 0.3.0 - 2026-11-07
 
 ### 破坏性变更
@@ -62,3 +80,5 @@
 [0.2.0]: https://github.com/bayunai/cordis-rs/releases/tag/v0.2.0
 
 [0.3.0]: https://github.com/bayunai/cordis-rs/releases/tag/v0.3.0
+
+[0.4.0]: https://github.com/bayunai/cordis-rs/releases/tag/v0.4.0

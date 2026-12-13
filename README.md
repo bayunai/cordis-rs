@@ -4,7 +4,7 @@
 资源归属、事件与运行时诊断。它不是 HTTP 框架、数据库抽象或动态插件加载器；这些能力应由
 应用或独立扩展实现。
 
-> 当前版本为 [`0.3.0`](CHANGELOG.md#030---2026-11-07)。从 0.2.x 升级前请阅读 [Definition 与 Fiber 迁移说明](docs/migration-plugin-definitions.md)及 [Loader／Include 迁移说明](docs/include.md#破坏性-api-迁移)。公共 API 尚未稳定。
+> 当前版本为 [`0.4.0`](CHANGELOG.md#040---2026-12-13)。从 0.3.x 升级请阅读 [CHANGELOG](CHANGELOG.md#040---2026-12-13)；从 0.2.x 升级前请阅读 [Definition 与 Fiber 迁移说明](docs/migration-plugin-definitions.md)及 [Loader／Include 迁移说明](docs/include.md#破坏性-api-迁移)。公共 API 尚未稳定。
 
 ## 适用场景
 
@@ -32,16 +32,16 @@
 
 ## 快速开始
 
-在应用的 `Cargo.toml` 中通过 Git 标签接入 0.3.0：
+在应用的 `Cargo.toml` 中通过 Git 标签接入 0.4.0：
 
 ```toml
 [dependencies]
 async-trait = "0.1"
-cordis-core = { git = "https://github.com/bayunai/cordis-rs", tag = "v0.3.0" }
+cordis-core = { git = "https://github.com/bayunai/cordis-rs", tag = "v0.4.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-> 其他 `cordis-*` crate 使用相同的 Git 仓库与 `v0.3.0` 标签；本版本以 Git 标签发布，不要求通过 crates.io 接入。
+> 其他 `cordis-*` crate 使用相同的 Git 仓库与 `v0.4.0` 标签；本版本以 Git 标签发布，不要求通过 crates.io 接入。
 
 ```rust
 use async_trait::async_trait;
