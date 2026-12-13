@@ -442,7 +442,7 @@ impl Context {
         Ok(self.unsubscribe_handle(event_id, listener_id))
     }
 
-    /// 向当前 Context 谱系派发观察事件；监听器错误向上返回。
+    /// 向当前 Context 谱系派发观察事件；按调用顺序聚合监听器错误和可捕获的 panic。
     pub fn emit<T: Send + Sync + 'static>(
         &self,
         key: EventKey<T>,

@@ -78,7 +78,7 @@ pub(crate) trait ParallelHandlerErased: Send + Sync {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum EventMode {
+pub enum EventMode {
     Observe,
     Waterfall,
     Serial,

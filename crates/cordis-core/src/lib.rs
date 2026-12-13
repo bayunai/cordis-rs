@@ -26,7 +26,8 @@ pub use diagnostics::{
     RuntimeSnapshot, UnavailableDependencySnapshot,
 };
 pub use effect::EffectHandle;
-pub use error::CoreError;
+pub use error::{CoreError, EventListenerError};
+pub use event::listener::EventMode;
 pub use event::{
     EventKey, ListenFilter, ListenOptions, Next, ParallelKey, SerialKey, Unsubscribe, WaterfallKey,
 };

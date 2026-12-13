@@ -5,6 +5,7 @@
 #[path = "common/helpers.rs"]
 mod common;
 use common::*;
+use cordis_core::EventMode;
 
 #[tokio::test]
 async fn events_preserve_order_and_propagate_errors() {
@@ -23,7 +24,10 @@ async fn events_preserve_order_and_propagate_errors() {
     root.emit(PING, &Ping(1)).unwrap();
     assert_eq!(recorder.snapshot(), vec![Ping(1)]);
     let err = root.emit(PING, &Ping(2)).unwrap_err();
-    assert!(matches!(err, CoreError::EventListener(_)));
+    assert!(
+        matches!(err, CoreError::EventDispatchFailed { mode: EventMode::Observe, errors, .. }
+        if errors.len() == 1 && matches!(errors[0].error.as_ref(), CoreError::EventListener(message) if message == "stop"))
+    );
 }
 
 #[tokio::test]
@@ -124,7 +128,7 @@ async fn parallel_runs_all_and_aggregates_errors() {
     let err = root.parallel(FANOUT, &Ping(1)).await.unwrap_err();
     assert!(matches!(
         err,
-        CoreError::ParallelDispatchFailed { errors, .. } if errors.len() == 1
+        CoreError::EventDispatchFailed { mode: EventMode::Parallel, errors, .. } if errors.len() == 1
     ));
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
@@ -588,4 +592,81 @@ async fn parallel_rechecks_unsubscribe_after_filtering() {
     )
     .unwrap();
     root.parallel(FANOUT, &Ping(1)).await.unwrap();
+}
+
+#[tokio::test]
+async fn emit_collects_typed_errors_and_panics_in_order() {
+    let runtime = runtime();
+    let root = runtime.root();
+    root.on(PING, |_| Err(CoreError::ContextDisposed)).unwrap();
+    root.on(PING, |_| panic!("observer panic")).unwrap();
+    let recorder = EventRecorder::<Ping>::new();
+    recorder.subscribe(&root, PING).unwrap();
+    let CoreError::EventDispatchFailed {
+        event,
+        mode,
+        errors,
+    } = root.emit(PING, &Ping(3)).unwrap_err()
+    else {
+        panic!("expected aggregate")
+    };
+    assert_eq!(event, PING.id());
+    assert_eq!(mode, EventMode::Observe);
+    assert_eq!(recorder.snapshot(), vec![Ping(3)]);
+    assert_eq!(errors.len(), 2);
+    assert_ne!(errors[0].listener_id, errors[1].listener_id);
+    assert!(matches!(*errors[0].error, CoreError::ContextDisposed));
+    assert!(
+        matches!(errors[1].error.as_ref(), CoreError::EventListener(message) if message.contains("observer panic"))
+    );
+}
+
+#[tokio::test]
+async fn parallel_isolates_panics_before_and_after_await() {
+    let runtime = runtime();
+    let root = runtime.root();
+    root.on_parallel(FANOUT, |_| -> std::future::Ready<Result<(), CoreError>> {
+        panic!("construction")
+    })
+    .unwrap();
+    root.on_parallel(FANOUT, |_| async {
+        tokio::task::yield_now().await;
+        panic!("poll")
+    })
+    .unwrap();
+    root.on_parallel(FANOUT, |_| async { Err(CoreError::ShutdownReentrant) })
+        .unwrap();
+    let CoreError::EventDispatchFailed { mode, errors, .. } =
+        root.parallel(FANOUT, &Ping(1)).await.unwrap_err()
+    else {
+        panic!("expected aggregate")
+    };
+    assert_eq!(mode, EventMode::Parallel);
+    assert_eq!(errors.len(), 3);
+    assert!(errors[0].error.to_string().contains("construction"));
+    assert!(errors[1].error.to_string().contains("poll"));
+    assert!(matches!(*errors[2].error, CoreError::ShutdownReentrant));
+}
+
+#[tokio::test]
+async fn emit_filter_failure_stops_dispatch_and_preserves_prior_errors() {
+    let runtime = runtime();
+    let root = runtime.root();
+    root.on(PING, |_| Err(CoreError::ContextDisposed)).unwrap();
+    root.on_with_options(
+        PING,
+        ListenOptions::new().filter(|_: &Ping| Err(CoreError::EventListener("filter".into()))),
+        |_| Ok(()),
+    )
+    .unwrap();
+    let recorder = EventRecorder::<Ping>::new();
+    recorder.subscribe(&root, PING).unwrap();
+    let CoreError::EventDispatchFailed { errors, .. } = root.emit(PING, &Ping(1)).unwrap_err()
+    else {
+        panic!("expected aggregate")
+    };
+    assert_eq!(errors.len(), 2);
+    assert!(matches!(*errors[0].error, CoreError::ContextDisposed));
+    assert!(errors[1].error.to_string().contains("filter"));
+    assert!(recorder.is_empty());
 }

@@ -8,7 +8,9 @@ use crate::{
     effect::{EffectScope, ExecutionGuard},
     registry::Registry,
 };
-use futures_util::future::join_all;
+use crate::{EventListenerError, error::format_panic_message};
+use futures_util::{FutureExt, future::join_all};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::{
     any::{Any, TypeId},
     sync::{Arc, atomic::Ordering},
@@ -67,6 +69,37 @@ impl Candidate {
     }
 }
 
+fn listener_failure(
+    listener_id: u64,
+    result: std::thread::Result<Result<(), CoreError>>,
+) -> Option<EventListenerError> {
+    let error = match result {
+        Ok(Ok(())) => return None,
+        Ok(Err(error)) => error,
+        Err(payload) => CoreError::EventListener(format_panic_message("event listener", payload)),
+    };
+    Some(EventListenerError {
+        listener_id,
+        error: Box::new(error),
+    })
+}
+
+fn dispatch_result(
+    event: &'static str,
+    mode: EventMode,
+    errors: Vec<EventListenerError>,
+) -> Result<(), CoreError> {
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(CoreError::EventDispatchFailed {
+            event,
+            mode,
+            errors,
+        })
+    }
+}
+
 impl Registry {
     pub(crate) fn emit_event(
         &self,
@@ -90,21 +123,32 @@ impl Registry {
                 })
                 .collect::<Vec<_>>()
         };
+        let mut errors = Vec::new();
         for (candidate, handler) in selected {
-            if !candidate.matches(payload)? {
-                continue;
+            match candidate.matches(payload) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(error) if errors.is_empty() => return Err(error),
+                Err(error) => {
+                    // 过滤失败仍立即中止，同时保留之前已发生的监听器错误。
+                    errors.push(EventListenerError {
+                        listener_id: candidate.id,
+                        error: Box::new(error),
+                    });
+                    break;
+                }
             }
             let Some(_guard) = candidate.enter(self, event_id) else {
                 continue;
             };
-            EVENT_SCOPES
-                .sync_scope(candidate.scopes(), || handler(payload))
-                .map_err(|error| match error {
-                    CoreError::EventListener(_) => error,
-                    other => CoreError::EventListener(other.to_string()),
-                })?;
+            let result = EVENT_SCOPES.sync_scope(candidate.scopes(), || {
+                catch_unwind(AssertUnwindSafe(|| handler(payload)))
+            });
+            if let Some(error) = listener_failure(candidate.id, result) {
+                errors.push(error);
+            }
         }
-        Ok(())
+        dispatch_result(event_id, EventMode::Observe, errors)
     }
 
     pub(crate) async fn waterfall_event<T: Send + Sync + 'static>(
@@ -242,29 +286,20 @@ impl Registry {
         }
 
         let results = join_all(eligible.into_iter().map(|(candidate, handler)| async move {
-            let Some(_guard) = candidate.enter(self, event_id) else {
-                return Ok(());
-            };
-            EVENT_SCOPES
-                .scope(candidate.scopes(), async { handler.invoke(payload).await })
-                .await
+            let _guard = candidate.enter(self, event_id)?;
+            let result = EVENT_SCOPES
+                .scope(
+                    candidate.scopes(),
+                    AssertUnwindSafe(async { handler.invoke(payload).await }).catch_unwind(),
+                )
+                .await;
+            listener_failure(candidate.id, result)
         }))
         .await;
-        let errors = results
-            .into_iter()
-            .filter_map(|result| match result {
-                Ok(()) => None,
-                Err(CoreError::EventListener(message)) => Some(message),
-                Err(other) => Some(other.to_string()),
-            })
-            .collect::<Vec<_>>();
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(CoreError::ParallelDispatchFailed {
-                event: event_id,
-                errors,
-            })
-        }
+        dispatch_result(
+            event_id,
+            EventMode::Parallel,
+            results.into_iter().flatten().collect(),
+        )
     }
 }

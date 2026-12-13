@@ -2,7 +2,7 @@
 //!
 //! 覆盖 Context、Service、事件、Fiber、注入与调度等失败路径。
 
-use crate::service::ServiceId;
+use crate::{EventMode, service::ServiceId};
 use std::any::Any;
 
 /// 将扩展边界捕获到的 panic 转换为可诊断、但不泄漏非字符串载荷的错误文本。
@@ -14,6 +14,15 @@ pub(crate) fn format_panic_message(boundary: &str, payload: Box<dyn Any + Send>)
     } else {
         format!("{boundary} panicked")
     }
+}
+
+/// 一次通知派发中失败的监听器及其原始错误。
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("监听器 {listener_id} 失败: {error}")]
+pub struct EventListenerError {
+    pub listener_id: u64,
+    #[source]
+    pub error: Box<CoreError>,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -54,10 +63,11 @@ pub enum CoreError {
     UnmountReentrant,
     #[error("事件监听器失败: {0}")]
     EventListener(String),
-    #[error("并行事件 {event} 分发失败: {errors:?}")]
-    ParallelDispatchFailed {
+    #[error("事件 {event} ({mode:?}) 分发失败: {errors:?}")]
+    EventDispatchFailed {
         event: &'static str,
-        errors: Vec<String>,
+        mode: EventMode,
+        errors: Vec<EventListenerError>,
     },
     #[error("插件挂载失败: {0}")]
     PluginApply(String),

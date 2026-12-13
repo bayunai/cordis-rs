@@ -158,6 +158,8 @@ Provider 开始释放时先标记 retiring，拒绝新绑定并请求已有消�
 
 同 ID 锁定 **模式 + TypeId**。Observe / Waterfall / Serial / Parallel 四模式。
 
+通知型事件 `emit` 顺序执行，`parallel` 并发执行。监听器返回错误或发生可展开的 panic 时继续执行其他有效监听器，最终按候选顺序返回 `EventDispatchFailed { event, mode, errors }`。每项包含监听器 ID 和原始 `CoreError`，panic 转为带诊断信息的 `EventListener`。过滤错误立即中止；若 emit 已收集错误，过滤错误追加到同一报告。Serial 和 Waterfall 遇错立即返回。
+
 派发快照只确定候选顺序。显式退订或所属 Scope 开始释放后，跳过尚未进入的回调；Waterfall 继续传给下一项。已进入的过滤器和监听器计入所属 Scope 的执行数，受控释放等待其返回或 Future 被丢弃后再执行清理。异步监听器应响应所属 Scope 的取消令牌。嵌套事件保留外层回调的等待关系，反向等待返回 `LifecycleReentrant`。
 
 监听选项（`*_with_options` / `ListenOptions`）：
