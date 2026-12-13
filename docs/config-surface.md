@@ -40,6 +40,14 @@ cordis-plugin-config-editor     ← 唯一 include_root · managed_entries · ra
 | **Include** | 路径、编解码、文件事务；`patches` 为组成载体 | 管理界面语义、本机 user 权威 |
 | **应用 Host** | HTTP、鉴权、页面；注入 deploy 路径列表与 user/home 绝对路径 | 不得把偏好文档冒充 Entry Config |
 
+## 配置组合和提交
+
+`cordis_loader::EntryPatch` 描述插入或整表覆盖。`ExtensionsConfig::from_patches` 从空根生成配置，`cordis_loader::apply_patches` 在给定配置的副本上执行同一算法。两者都逐条验证中间树。Loader 与 Include 共享结构校验，Catalog 另行检查工厂和服务声明。
+
+Config Editor 在持有 user 编辑锁时捕获有序 deploy、user、home 文档。启动、reload 和表单视图使用同一层次顺序。编辑和启停只替换快照中的 user，校验完成后再次比对来源原文及文件是否存在。发现变化返回 `ConfigConflict`，由调用方重新载入后发起新编辑。提交使用已验证快照生成的 patches。
+
+协调失败时，只有 user 文件仍等于本次发布内容才恢复原文（包括注释和原先缺失的状态）。恢复失败会同时报告协调错误与恢复错误。文件恢复不保证已执行的插件生命周期回滚。外部工具若绕过编辑锁，仍可在最后一次文件检查与写入之间修改文件。
+
 ## 空根 / deploy / user / home / effective
 
 | 层 | 含义 | 持久化 |

@@ -72,6 +72,8 @@ Loader 的 `ENTRY_LOCATION` 只提供条目与所属树的位置，不再携带�
 
 ## 顺序 patches
 
+Rust 调用方从 `cordis_loader` 导入 `EntryPatch` 和 `apply_patches`。原 Config Editor 的 `compose_entries` 调用改用 `ExtensionsConfig::from_patches`，错误类型为 `SourceError`。Include 负责读取来源、调用组合算法和验证写回结果。
+
 每个 patch 可包含 `id`、`insert`、`name`、`config`、`disabled`、`group`、`inject`、`isolate`。
 `id` 使用当前文件树内唯一的条目 ID，例如 Group `workers` 内的 `sender` 仍使用 `sender`，不带 Group 或外层 Include 前缀。向该 Group 插入时使用 `id = "workers"`。patch 不能穿过嵌套 Include 边界修改另一文件树；需在对应 Include 的 patches 中指定其树内 ID。
 

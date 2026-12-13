@@ -1,7 +1,8 @@
 //! 受信任的 Entry 配置快照与整表提交；表单投影与字段操作属于 settings 插件。
 use crate::{
     EntryId, EntryOptions, EntryUpdate, LoaderControlError, PreparedExtension,
-    loader::{commit_tree_locked, patch_entry},
+    config::edit::{find_entry, patch_entry},
+    loader::commit_tree_locked,
     tree::{RuntimeTree, ensure_tree_revision_control},
 };
 use std::{
@@ -122,7 +123,7 @@ pub(crate) async fn commit_owned(
     }
     ensure_tree_revision_control(tree).await?;
     let mut target = tree.desired.lock().expect("desired").clone();
-    let mut entry = find(&target.extensions, local)?;
+    let mut entry = find_entry(&target.extensions, local)?;
     if entry.group {
         return Err(LoaderControlError::ConfigNotEditable);
     }
@@ -158,7 +159,7 @@ fn snapshot_locked(
     tree: &RuntimeTree,
     local: &str,
 ) -> Result<EntryConfigSnapshot, LoaderControlError> {
-    let entry = find(&tree.desired.lock().expect("desired").extensions, local)?;
+    let entry = find_entry(&tree.desired.lock().expect("desired").extensions, local)?;
     view(tree, local, &entry)
 }
 
@@ -226,8 +227,4 @@ fn ensure_available(tree: &Arc<RuntimeTree>, local: &str) -> Result<(), LoaderCo
         return Err(LoaderControlError::LoaderUnavailable);
     }
     Ok(())
-}
-
-fn find(entries: &[EntryOptions], path: &str) -> Result<EntryOptions, LoaderControlError> {
-    crate::loader::find_entry(entries, path)
 }

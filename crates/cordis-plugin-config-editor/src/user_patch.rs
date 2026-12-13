@@ -1,7 +1,7 @@
 //! 本机 user 覆盖文档：权威在独立文件，不写进 Include path 源文件。
 
-use crate::patch_file::{file_task, parse_patch_document};
-use cordis_plugin_include::EntryPatch;
+use crate::patch_file::{file_task, parse_patch_document, read_source};
+use cordis_loader::EntryPatch;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -134,7 +134,8 @@ struct HeldEdit {
 
 impl UserPatchEdit {
     pub async fn load(&self) -> Result<UserPatchDocument, String> {
-        self.transaction(|path| load_document(&path)).await
+        self.transaction(|path| parse_user(&path, &read_source(&path)?))
+            .await
     }
 
     pub async fn store(&self, document: &UserPatchDocument) -> Result<(), String> {
@@ -143,7 +144,7 @@ impl UserPatchEdit {
             .await
     }
 
-    async fn transaction<T: Send + 'static>(
+    pub(crate) async fn transaction<T: Send + 'static>(
         &self,
         operation: impl FnOnce(PathBuf) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
@@ -259,11 +260,15 @@ fn acquire_file_lock(path: &Path) -> Result<fs::File, String> {
     Ok(file)
 }
 
-fn load_document(path: &Path) -> Result<UserPatchDocument, String> {
-    match fs::read_to_string(path) {
-        Ok(text) if text.trim().is_empty() => Ok(UserPatchDocument::empty()),
-        Ok(text) => {
-            let document: UserPatchDocument = parse_patch_document(path, &text)?;
+pub(crate) fn parse_user(
+    path: &Path,
+    source: &Option<String>,
+) -> Result<UserPatchDocument, String> {
+    match source {
+        None => Ok(UserPatchDocument::empty()),
+        Some(text) if text.trim().is_empty() => Ok(UserPatchDocument::empty()),
+        Some(text) => {
+            let document: UserPatchDocument = parse_patch_document(path, text)?;
             if document.version != USER_PATCH_VERSION {
                 return Err(format!(
                     "不支持的 user patch 版本 {}；当前要求 {USER_PATCH_VERSION}",
@@ -272,43 +277,50 @@ fn load_document(path: &Path) -> Result<UserPatchDocument, String> {
             }
             Ok(document)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(UserPatchDocument::empty())
-        }
-        Err(error) => Err(format!("无法读取 user patch {}: {error}", path.display())),
     }
 }
 
 fn save_document(path: &Path, document: &UserPatchDocument) -> Result<(), String> {
+    let text = encode_document(document)?;
+    write_source(path, text.as_deref())
+}
+
+pub(crate) fn encode_document(document: &UserPatchDocument) -> Result<Option<String>, String> {
     if document.patches.is_empty() {
-        match fs::remove_file(path) {
+        return Ok(None);
+    }
+    let mut document = document.clone();
+    document.version = USER_PATCH_VERSION;
+    toml::to_string_pretty(&document)
+        .map(Some)
+        .map_err(|error| format!("无法序列化 user patch：{error}"))
+}
+
+pub(crate) fn write_source(path: &Path, text: Option<&str>) -> Result<(), String> {
+    let Some(text) = text else {
+        return match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(format!("无法清除 user patch {}: {error}", path.display())),
-        }
-    } else {
-        let parent = ensure_parent(path)?;
-        let name = path
-            .file_name()
-            .ok_or_else(|| "user patch 路径没有文件名".to_owned())?;
-        let mut document = document.clone();
-        document.version = USER_PATCH_VERSION;
-        let text = toml::to_string_pretty(&document)
-            .map_err(|error| format!("无法序列化 user patch：{error}"))?;
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let temporary = parent.join(format!(
-            ".{}.{}.{}.tmp",
-            name.to_string_lossy(),
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        publish_user_patch(path, &temporary, |file| {
-            file.write_all(text.as_bytes())
-                .map_err(|error| format!("无法写入临时 user patch：{error}"))?;
-            file.sync_all()
-                .map_err(|error| format!("无法同步临时 user patch：{error}"))
-        })
-    }
+            Err(error) => Err(format!("无法清除 user patch：{error}")),
+        };
+    };
+    let parent = ensure_parent(path)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| "user patch 路径没有文件名".to_owned())?;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let temporary = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        name.to_string_lossy(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    publish_user_patch(path, &temporary, |file| {
+        file.write_all(text.as_bytes())
+            .map_err(|error| format!("无法写入临时 user patch：{error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("无法同步临时 user patch：{error}"))
+    })
 }
 
 /// 仅成功 create_new 后才拥有临时文件；发布前的任何失败都在关闭句柄后清理。

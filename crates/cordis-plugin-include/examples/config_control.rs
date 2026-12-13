@@ -2,6 +2,7 @@
 //! 表单写入本机 user patch，不 bake 进空根或 deploy patch。
 use async_trait::async_trait;
 use cordis_core::{Context, CoreError, Plugin, Runtime};
+use cordis_loader::EntryPatch;
 use cordis_loader::{
     EntryOptions, ExtensionCatalog, ExtensionFactory, LOADER, LoaderError, LoaderPlugin,
     PreparedExtension,
@@ -10,7 +11,7 @@ use cordis_plugin_config_editor::{
     ConfigEditorConfig, ConfigEditorPlugin, PATCH_FILE_VERSION, PatchFileDocument,
     prepare_root_include,
 };
-use cordis_plugin_include::{EntryPatch, IncludeFactory};
+use cordis_plugin_include::IncludeFactory;
 use cordis_plugin_settings::{ConfigOperation, SETTINGS, SettingsPlugin};
 use schemars::JsonSchema;
 use serde::Deserialize;

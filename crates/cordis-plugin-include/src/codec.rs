@@ -51,11 +51,11 @@ impl Format {
         };
         finite(&value)?;
         let config: ExtensionsConfig = value.try_into().map_err(|_| invalid())?;
-        crate::patches::validate(&config)?;
+        config.validate_structure()?;
         Ok(config)
     }
     pub(crate) fn serialize(self, config: &ExtensionsConfig) -> Result<Vec<u8>, SourceError> {
-        crate::patches::validate(config)?;
+        config.validate_structure()?;
         let bytes = match self {
             Self::Toml => toml::to_string_pretty(config)
                 .map(String::into_bytes)

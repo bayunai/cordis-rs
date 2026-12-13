@@ -1,6 +1,7 @@
 //! 配置控制面读取必须把层数据与已加载 Schema 作为同一版本处理。
 use async_trait::async_trait;
 use cordis_core::{Context, CoreError, Fiber, Plugin, Runtime};
+use cordis_loader::EntryPatch;
 use cordis_loader::{
     EntryOptions, ExtensionCatalog, ExtensionFactory, LOADER, LoaderControlError, LoaderError,
     LoaderPlugin, PreparedExtension,
@@ -9,7 +10,7 @@ use cordis_plugin_config_editor::{
     CONFIG_EDITOR, ConfigEditability, ConfigEditorConfig, ConfigEditorPlugin, ConfigReadOnlyReason,
     PATCH_FILE_VERSION, PatchFileDocument, UserPatchDocument, UserPatchStore, prepare_root_include,
 };
-use cordis_plugin_include::{EntryPatch, IncludeFactory};
+use cordis_plugin_include::IncludeFactory;
 use cordis_plugin_settings::{ConfigOperation, SETTINGS, SettingsPlugin};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

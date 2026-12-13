@@ -1,13 +1,20 @@
-//! 启动时的配置组合。只生成声明，不访问 Loader、不挂载插件或写配置内容；读取可创建锁锚点。
+//! 启动、读取和编辑共享分层快照。发布前检查文件版本，失败恢复只覆盖本次写入。
 
 use crate::{
     ConfigEditorConfig,
-    patch_file::{PatchFileDocument, file_task, load_ordered_patches},
-    user_patch::{UserPatchDocument, UserPatchStore},
+    patch_file::{PatchFileDocument, file_task, read_source},
+    user_patch::{
+        UserPatchDocument, UserPatchEdit, UserPatchStore, encode_document, parse_user, write_source,
+    },
 };
-use cordis_loader::{EntryOptions, LoaderControlError, SourceError, SourceErrorKind};
-use cordis_plugin_include::{EntryPatch, IncludeConfig, include_root_entry};
-use std::path::{Path, PathBuf};
+use cordis_loader::{
+    EntryOptions, EntryPatch, ExtensionsConfig, LoaderControlError, SourceError, SourceErrorKind,
+};
+use cordis_plugin_include::{IncludeConfig, include_root_entry};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// 读取 deploy → user → home，生成包含完整 patches 的根 Include 声明。
 ///
@@ -28,54 +35,153 @@ pub async fn prepare_root_include(
         .await
         .map_err(layer_error)?
         .map_err(|source| LoaderControlError::Source { source })?;
-    let user = UserPatchStore::new(&config.user_patch_path)
-        .load()
+    let edit = UserPatchStore::new(&config.user_patch_path)
+        .begin_edit()
         .await
         .map_err(layer_error)?;
-    let patches =
-        read_layer_patches(&config.deploy_patch_paths, &user, &config.home_patch_path).await?;
+    let snapshot =
+        LayerSnapshot::capture(&edit, &config.deploy_patch_paths, &config.home_patch_path).await?;
     let mut include: IncludeConfig = entry
         .config
         .try_into()
         .map_err(|_| layer_error("无法解析生成的根 Include 配置".into()))?;
-    include.patches = patches;
+    include.patches = snapshot.patches();
     entry.config = toml::Value::try_from(include)
         .map_err(|_| layer_error("无法序列化根 Include 配置".into()))?;
     Ok(entry)
 }
 
-/// 启动组合与运行期编辑共用同一层次顺序，避免维护两套 patch 算法。
-pub(crate) async fn read_layer_patches(
-    deploy: &[PathBuf],
-    user: &UserPatchDocument,
-    home: &Path,
-) -> Result<Vec<EntryPatch>, LoaderControlError> {
-    Ok(LayerPatches::read(deploy, home).await?.with_user(user))
+/// 原文仅用于提交前比较，不能输出到诊断中。
+struct SourceVersion {
+    path: PathBuf,
+    text: Option<String>,
 }
 
-/// 一次读取的不可变层数据。版本检查、继承和有效配置必须从同一份数据派生，
-/// 不得检查后重新读文件，否则外部修改可能让配置与 Schema 属于不同版本。
-pub(crate) struct LayerPatches {
-    pub deploy: Vec<EntryPatch>,
-    home: Vec<EntryPatch>,
+/// 同一编辑事务的原始输入。候选配置只替换 user，其他层与版本共享。
+pub(crate) struct LayerSnapshot {
+    deploy: Arc<[EntryPatch]>,
+    home: Arc<[EntryPatch]>,
+    pub user: UserPatchDocument,
+    versions: Arc<[SourceVersion]>,
+    original_user: Arc<Option<String>>,
 }
 
-impl LayerPatches {
-    pub async fn read(deploy: &[PathBuf], home: &Path) -> Result<Self, LoaderControlError> {
-        Ok(Self {
-            deploy: load_ordered_patches(deploy).await.map_err(layer_error)?,
-            home: PatchFileDocument::load(home)
-                .await
-                .map_err(layer_error)?
-                .patches,
+impl LayerSnapshot {
+    pub async fn capture(
+        edit: &UserPatchEdit,
+        deploy: &[PathBuf],
+        home: &Path,
+    ) -> Result<Self, LoaderControlError> {
+        let paths = deploy.to_vec();
+        let home = home.to_owned();
+        edit.transaction(move |user_path| {
+            let mut versions = Vec::new();
+            let mut read = |path: PathBuf| {
+                let text = read_source(&path)?;
+                let document = PatchFileDocument::parse(&path, &text)?;
+                versions.push(SourceVersion { path, text });
+                Ok::<_, String>(document.patches)
+            };
+            let mut deploy = Vec::new();
+            for path in paths {
+                deploy.extend(read(path)?);
+            }
+            let home = read(home)?;
+            let text = read_source(&user_path)?;
+            let user = parse_user(&user_path, &text)?;
+
+            Ok(Self {
+                deploy: deploy.into(),
+                home: home.into(),
+                user,
+                versions: versions.into(),
+                original_user: Arc::new(text),
+            })
         })
+        .await
+        .map_err(layer_error)
     }
 
-    pub fn with_user(&self, user: &UserPatchDocument) -> Vec<EntryPatch> {
-        let mut patches = self.deploy.clone();
-        patches.extend(user.to_entry_patches());
-        patches.extend(self.home.iter().cloned());
-        patches
+    pub fn with_user(&self, user: UserPatchDocument) -> Self {
+        Self {
+            deploy: self.deploy.clone(),
+            home: self.home.clone(),
+            versions: self.versions.clone(),
+            original_user: self.original_user.clone(),
+            user,
+        }
+    }
+
+    fn ordered(&self, user: Vec<EntryPatch>) -> Vec<EntryPatch> {
+        self.deploy
+            .iter()
+            .cloned()
+            .chain(user)
+            .chain(self.home.iter().cloned())
+            .collect()
+    }
+
+    pub fn patches(&self) -> Vec<EntryPatch> {
+        self.ordered(self.user.to_entry_patches())
+    }
+
+    pub fn deploy_tree(&self) -> Result<ExtensionsConfig, LoaderControlError> {
+        ExtensionsConfig::from_patches(&self.deploy)
+            .map_err(|source| LoaderControlError::Source { source })
+    }
+
+    pub fn inherited_tree(&self) -> Result<ExtensionsConfig, LoaderControlError> {
+        ExtensionsConfig::from_patches(&self.ordered(Vec::new()))
+            .map_err(|source| LoaderControlError::Source { source })
+    }
+
+    pub fn effective_tree(&self) -> Result<ExtensionsConfig, LoaderControlError> {
+        ExtensionsConfig::from_patches(&self.patches())
+            .map_err(|source| LoaderControlError::Source { source })
+    }
+
+    /// 在持有 user 文件锁的同一阻塞任务中比对来源，绝不重新解析或合成候选。
+    pub async fn publish(&self, edit: &UserPatchEdit) -> Result<PublishedUser, LoaderControlError> {
+        let versions = self.versions.clone();
+        let user = self.user.clone();
+        let original = self.original_user.clone();
+        let result = edit
+            .transaction(move |path| {
+                let text = encode_document(&user)?;
+                for version in versions.iter() {
+                    if read_source(&version.path)? != version.text {
+                        return Ok(Err(version.path.clone()));
+                    }
+                }
+                if read_source(&path)? != *original {
+                    return Ok(Err(path));
+                }
+                write_source(&path, text.as_deref())?;
+                Ok(Ok(PublishedUser { original, text }))
+            })
+            .await
+            .map_err(layer_error)?;
+        result.map_err(|path| LoaderControlError::ConfigConflict {
+            source_id: path.display().to_string(),
+        })
+    }
+}
+
+/// 仅恢复本次发布的文件；外部写入不能被失败处理覆盖。
+pub(crate) struct PublishedUser {
+    original: Arc<Option<String>>,
+    text: Option<String>,
+}
+
+impl PublishedUser {
+    pub async fn restore(self, edit: &UserPatchEdit) -> Result<(), String> {
+        edit.transaction(move |path| {
+            if read_source(&path)? != self.text {
+                return Err("user 文件在提交后已被外部修改".into());
+            }
+            write_source(&path, self.original.as_deref())
+        })
+        .await
     }
 }
 
@@ -89,8 +195,55 @@ pub(crate) fn layer_error(message: String) -> LoaderControlError {
 mod tests {
     use super::*;
     use crate::{PATCH_FILE_VERSION, PatchFileDocument};
-    use cordis_loader::ExtensionsConfig;
-    use cordis_plugin_include::apply_patches;
+    use cordis_loader::apply_patches;
+
+    #[tokio::test]
+    async fn publication_rejects_each_changed_source_without_overwriting_user() {
+        for layer in ["deploy", "home", "user"] {
+            let dir = tempfile::tempdir().unwrap();
+            let deploy = dir.path().join("deploy");
+            let home = dir.path().join("home");
+            let user = dir.path().join("user");
+            std::fs::write(&deploy, "version = 1").unwrap();
+            let edit = UserPatchStore::new(&user).begin_edit().await.unwrap();
+            let snapshot = LayerSnapshot::capture(&edit, &[deploy], &home)
+                .await
+                .unwrap();
+            let changed = dir.path().join(layer);
+            std::fs::write(&changed, "external-secret = [").unwrap();
+            let result = snapshot.publish(&edit).await;
+            assert!(
+                matches!(result, Err(LoaderControlError::ConfigConflict { source_id }) if source_id == changed.display().to_string())
+            );
+            assert_eq!(
+                std::fs::read_to_string(changed).unwrap(),
+                "external-secret = ["
+            );
+            assert_eq!(user.exists(), layer == "user");
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_preserves_exact_document_and_rejects_intervening_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user");
+        let original = "# formatting matters\nversion=1\n";
+        std::fs::write(&user, original).unwrap();
+        let edit = UserPatchStore::new(&user).begin_edit().await.unwrap();
+        let snapshot = LayerSnapshot::capture(&edit, &[], &dir.path().join("home"))
+            .await
+            .unwrap();
+        let mut document = snapshot.user.clone();
+        document.upsert_disabled("one", "demo", Some(true));
+        let candidate = snapshot.with_user(document);
+        let published = candidate.publish(&edit).await.unwrap();
+        published.restore(&edit).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&user).unwrap(), original);
+        let published = candidate.publish(&edit).await.unwrap();
+        std::fs::write(&user, "# external").unwrap();
+        assert!(published.restore(&edit).await.is_err());
+        assert_eq!(std::fs::read_to_string(&user).unwrap(), "# external");
+    }
 
     #[tokio::test]
     async fn captured_layers_do_not_reread_files_when_composing_views() {
@@ -108,15 +261,19 @@ mod tests {
             }],
         };
         std::fs::write(&deploy, toml::to_string(&document).unwrap()).unwrap();
-        let captured = LayerPatches::read(std::slice::from_ref(&deploy), &home)
+        let edit = UserPatchStore::new(dir.path().join("user.toml"))
+            .begin_edit()
             .await
             .unwrap();
-        let expected = captured.with_user(&UserPatchDocument::empty());
+        let captured = LayerSnapshot::capture(&edit, std::slice::from_ref(&deploy), &home)
+            .await
+            .unwrap();
+        let expected = captured.patches();
         // 检查与投影之间即便文件被外部改写，也只能使用已经捕获的那份数据。
         std::fs::write(&deploy, "broken = [").unwrap();
         std::fs::write(&home, "broken = [").unwrap();
-        assert!(captured.with_user(&UserPatchDocument::empty()) == expected);
-        let tree = crate::compose_entries(&expected).unwrap();
+        assert!(captured.patches() == expected);
+        let tree = captured.effective_tree().unwrap();
         assert_eq!(tree.extensions[0].name, "public");
         assert_eq!(tree.extensions[0].config["message"].as_str(), Some("old"));
     }

@@ -3,7 +3,10 @@
 use crate::{
     EntryTreeSource,
     catalog::{FactoryDescriptor, InjectionDescriptorInfo, IsolationDescriptorInfo},
-    config::{EntryOptions, ExtensionsConfig, InjectConfig, IsolateConfig},
+    config::{
+        EntryOptions, EntryUpdate, ExtensionsConfig,
+        edit::{insert_entry, remove_entry},
+    },
     error::{ConfigProjectionError, LoaderError},
     plugin::LoaderInner,
     snapshot::{EntryId, LoaderSnapshot},
@@ -25,14 +28,6 @@ pub enum LoaderEvent {
 }
 
 pub static LOADER: ServiceKey<Loader> = ServiceKey::new("cordis.loader@1");
-
-#[derive(Debug, Clone, Default)]
-pub struct EntryUpdate {
-    pub config: Option<toml::Value>,
-    pub disabled: Option<bool>,
-    pub inject: Option<Option<InjectConfig>>,
-    pub isolate: Option<Option<IsolateConfig>>,
-}
 
 /// 跨树移动一侧的持久化结果，不包含配置正文。
 #[derive(Debug, Clone)]
@@ -668,146 +663,6 @@ pub(crate) async fn commit_tree_locked(
     }
 }
 
-/// 在同一 EntryTree 的嵌套声明中按本地 ID 查找；Group 不是地址命名空间。
-pub(crate) fn find_entry(
-    entries: &[EntryOptions],
-    id: &str,
-) -> Result<EntryOptions, LoaderControlError> {
-    if id.is_empty() || id.contains(':') {
-        return Err(LoaderControlError::EntryNotFound { path: id.into() });
-    }
-    fn find(
-        entries: &[EntryOptions],
-        id: &str,
-    ) -> Result<Option<EntryOptions>, LoaderControlError> {
-        for entry in entries {
-            if entry.id == id {
-                return Ok(Some(entry.clone()));
-            }
-            if entry.group
-                && let Some(found) = find(&entry.children()?, id)?
-            {
-                return Ok(Some(found));
-            }
-        }
-        Ok(None)
-    }
-    find(entries, id)?.ok_or_else(|| LoaderControlError::EntryNotFound { path: id.into() })
-}
-
-fn edit_entry(
-    entries: &mut [EntryOptions],
-    id: &str,
-    edit: &mut impl FnMut(&mut EntryOptions) -> Result<(), LoaderControlError>,
-) -> Result<bool, LoaderControlError> {
-    for entry in entries {
-        if entry.id == id {
-            edit(entry)?;
-            return Ok(true);
-        }
-        if entry.group {
-            let mut children = entry.children()?;
-            if edit_entry(&mut children, id, edit)? {
-                entry.set_children(children)?;
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-fn insert_entry(
-    entries: &mut Vec<EntryOptions>,
-    parent: Option<&str>,
-    position: Option<usize>,
-    entry: EntryOptions,
-) -> Result<(), LoaderControlError> {
-    match find_entry(entries, &entry.id) {
-        Ok(_) => return Err(LoaderControlError::EntryExists { path: entry.id }),
-        Err(LoaderControlError::EntryNotFound { .. }) => {}
-        Err(error) => return Err(error),
-    }
-    let Some(parent) = parent else {
-        let index = position.unwrap_or(entries.len()).min(entries.len());
-        entries.insert(index, entry);
-        return Ok(());
-    };
-    if parent.is_empty() || parent.contains(':') {
-        return Err(LoaderControlError::ParentNotGroup {
-            path: parent.into(),
-        });
-    }
-    let mut candidate = Some(entry);
-    if !edit_entry(entries, parent, &mut |group| {
-        if !group.group {
-            return Err(LoaderControlError::ParentNotGroup {
-                path: parent.into(),
-            });
-        }
-        let mut children = group.children()?;
-        let index = position.unwrap_or(children.len()).min(children.len());
-        children.insert(index, candidate.take().expect("one matching group"));
-        group.set_children(children)?;
-        Ok(())
-    })? {
-        return Err(LoaderControlError::ParentNotGroup {
-            path: parent.into(),
-        });
-    }
-    Ok(())
-}
-
-fn remove_entry(
-    entries: &mut Vec<EntryOptions>,
-    id: &str,
-) -> Result<EntryOptions, LoaderControlError> {
-    find_entry(entries, id)?;
-    fn remove(
-        entries: &mut Vec<EntryOptions>,
-        id: &str,
-    ) -> Result<Option<EntryOptions>, LoaderControlError> {
-        if let Some(index) = entries.iter().position(|entry| entry.id == id) {
-            return Ok(Some(entries.remove(index)));
-        }
-        for entry in entries {
-            if entry.group {
-                let mut children = entry.children()?;
-                if let Some(found) = remove(&mut children, id)? {
-                    entry.set_children(children)?;
-                    return Ok(Some(found));
-                }
-            }
-        }
-        Ok(None)
-    }
-    remove(entries, id)?.ok_or_else(|| LoaderControlError::EntryNotFound { path: id.into() })
-}
-
-fn move_local(
-    config: &mut ExtensionsConfig,
-    path: &str,
-    parent: Option<&str>,
-    position: Option<usize>,
-) -> Result<(), LoaderControlError> {
-    let entry = find_entry(&config.extensions, path)?;
-    if let Some(parent) = parent {
-        let descendant = if entry.group {
-            match find_entry(&entry.children()?, parent) {
-                Ok(_) => true,
-                Err(LoaderControlError::EntryNotFound { .. }) => false,
-                Err(error) => return Err(error),
-            }
-        } else {
-            false
-        };
-        if parent == path || descendant {
-            return Err(LoaderControlError::InvalidMove { path: path.into() });
-        }
-    }
-    let entry = remove_entry(&mut config.extensions, path)?;
-    insert_entry(&mut config.extensions, parent, position, entry)
-}
-
 fn map_config_type_error(error: LoaderError) -> LoaderControlError {
     match error {
         LoaderError::InvalidConfig { .. }
@@ -816,28 +671,4 @@ fn map_config_type_error(error: LoaderError) -> LoaderControlError {
         | LoaderError::UnknownFactory { .. } => LoaderControlError::ConfigValidation,
         other => LoaderControlError::Loader(other),
     }
-}
-
-pub(crate) fn patch_entry(
-    entries: &mut [EntryOptions],
-    path: &str,
-    patch: EntryUpdate,
-) -> Result<(), LoaderControlError> {
-    find_entry(entries, path)?;
-    edit_entry(entries, path, &mut |entry| {
-        if let Some(config) = &patch.config {
-            entry.config = config.clone();
-        }
-        if let Some(disabled) = patch.disabled {
-            entry.disabled = disabled;
-        }
-        if let Some(inject) = &patch.inject {
-            entry.inject = inject.clone();
-        }
-        if let Some(isolate) = &patch.isolate {
-            entry.isolate = isolate.clone();
-        }
-        Ok(())
-    })?;
-    Ok(())
 }

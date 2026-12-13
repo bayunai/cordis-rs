@@ -2,7 +2,7 @@
 //!
 //! Core 仍只负责 Plugin、Fiber、Service、Effect 与生命周期。Loader 负责校验条目、
 //! 构造插件，并仅对创建、删除、移动、启停或配置变化的节点做生命周期操作；无关 Entry
-//! 保留原 Fiber、Context 与服务。文件编解码、来源目录、初始文件及 patches 属于 Include。
+//! 保留原 Fiber、Context 与服务。声明式 Patch 与结构校验由 Loader 统一执行，文件编解码、来源目录及初始文件属于 Include。
 //! 纯排序只更新快照/声明顺序，不重启 Fiber。不加载动态库、不提供 HTTP 管理接口。
 //! [`PreparedExtension::volatile`] 可将配置划分为普通部分与热部分，后者通过只读
 //! [`ConfigRef`] 原地提交完整快照，不重建 Active 插件的服务和 Effect。
@@ -32,13 +32,13 @@ pub use catalog::{
     InjectionDescriptorInfo, IsolationDescriptor, IsolationDescriptorInfo,
 };
 pub use config::{
-    CONFIG_VERSION, EntryOptions, ExtensionsConfig, GROUP_NAME, InjectConfig, IsolateConfig,
-    IsolateValue,
+    CONFIG_VERSION, EntryOptions, EntryPatch, EntryUpdate, ExtensionsConfig, GROUP_NAME,
+    InjectConfig, IsolateConfig, IsolateValue, apply_patches,
 };
 pub use config_control::{ConfigRevision, EntryConfigSnapshot};
 pub use error::{ConfigProjectionError, LoaderError};
 pub use loader::{
-    ConfigTransaction, EntryUpdate, LOADER, Loader, LoaderControlError, LoaderEvent, LoaderSubtree,
+    ConfigTransaction, LOADER, Loader, LoaderControlError, LoaderEvent, LoaderSubtree,
     MovePersistence,
 };
 pub use meta::{ENTRY_LOCATION, EntryLocation};

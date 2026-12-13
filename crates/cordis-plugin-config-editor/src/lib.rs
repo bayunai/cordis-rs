@@ -13,9 +13,7 @@ pub use composition::prepare_root_include;
 pub use layers::{
     ConfigEditability, ConfigEditorConfig, ConfigReadOnlyReason, LayeredEntryConfig, ManagedEntry,
 };
-pub use patch_file::{
-    PATCH_FILE_VERSION, PatchFileDocument, compose_entries, load_ordered_patches,
-};
+pub use patch_file::{PATCH_FILE_VERSION, PatchFileDocument, load_ordered_patches};
 pub use service::{CONFIG_EDITOR, ConfigEditorPlugin, ConfigEditorService};
 pub use user_patch::{
     USER_PATCH_VERSION, UserPatch, UserPatchDocument, UserPatchEdit, UserPatchStore,

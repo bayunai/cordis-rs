@@ -1,8 +1,7 @@
 use cordis_core::Runtime;
-use cordis_loader::{EntryOptions, EntryTreeSource, ExtensionsConfig, SourceErrorKind};
+use cordis_loader::{EntryOptions, EntryPatch, EntryTreeSource, ExtensionsConfig, SourceErrorKind};
 use cordis_plugin_include::{
-    EntryPatch, FileSource, INCLUDE_LOCATION, IncludeConfig, apply_patches, include_root_entry,
-    load_extensions,
+    FileSource, INCLUDE_LOCATION, IncludeConfig, include_root_entry, load_extensions,
 };
 use std::{fs, path::Path};
 
@@ -99,132 +98,6 @@ async fn initial_does_not_overwrite_a_file_created_after_open() {
         document(vec![entry("other", 2)])
     );
     runtime.shutdown().await.unwrap();
-}
-
-#[test]
-fn sequential_patches_resolve_tree_local_ids_inside_groups_and_preserve_base() {
-    let base = document(vec![
-        EntryOptions::group("group", vec![entry("same", 1)]).unwrap(),
-        entry("outside", 2),
-    ]);
-    let patches = vec![
-        EntryPatch {
-            id: Some("group".into()),
-            insert: Some(vec![entry("inserted", 3)]),
-            ..Default::default()
-        },
-        EntryPatch {
-            id: Some("inserted".into()),
-            name: Some("test".into()),
-            disabled: Some(true),
-            ..Default::default()
-        },
-        EntryPatch {
-            id: Some("same".into()),
-            config: Some(toml::toml! {value=4}.into()),
-            ..Default::default()
-        },
-    ];
-    let next = apply_patches(&base, &patches).unwrap();
-    let children = next.extensions[0].children().unwrap();
-    assert_eq!(children[0].config["value"].as_integer(), Some(4));
-    assert!(children[1].disabled);
-    assert_eq!(next.extensions[1].config["value"].as_integer(), Some(2));
-    assert_eq!(
-        base.extensions[0].children().unwrap()[0].config["value"].as_integer(),
-        Some(1)
-    );
-}
-
-#[test]
-fn tree_local_ids_reject_duplicates_across_groups_and_old_group_addresses() {
-    let duplicate = document(vec![
-        EntryOptions::group("left", vec![entry("same", 1)]).unwrap(),
-        EntryOptions::group("right", vec![entry("same", 2)]).unwrap(),
-    ]);
-    assert!(apply_patches(&duplicate, &[]).is_err());
-    let base = document(vec![
-        EntryOptions::group(
-            "outer",
-            vec![EntryOptions::group("inner", vec![entry("leaf", 1)]).unwrap()],
-        )
-        .unwrap(),
-    ]);
-    for id in ["outer:inner:leaf", "inner:leaf"] {
-        assert!(
-            apply_patches(
-                &base,
-                &[EntryPatch {
-                    id: Some(id.into()),
-                    disabled: Some(true),
-                    ..Default::default()
-                }]
-            )
-            .is_err()
-        );
-    }
-    let next = apply_patches(
-        &base,
-        &[EntryPatch {
-            id: Some("leaf".into()),
-            disabled: Some(true),
-            ..Default::default()
-        }],
-    )
-    .unwrap();
-    assert!(
-        next.extensions[0].children().unwrap()[0]
-            .children()
-            .unwrap()[0]
-            .disabled
-    );
-    assert!(
-        !base.extensions[0].children().unwrap()[0]
-            .children()
-            .unwrap()[0]
-            .disabled
-    );
-}
-
-#[test]
-fn invalid_patches_fail_instead_of_skipping() {
-    let base = document(vec![entry("one", 1)]);
-    for patch in [
-        EntryPatch {
-            id: Some("missing".into()),
-            disabled: Some(true),
-            ..Default::default()
-        },
-        EntryPatch {
-            id: Some("one".into()),
-            name: Some("wrong".into()),
-            ..Default::default()
-        },
-        EntryPatch {
-            id: Some("one".into()),
-            insert: Some(vec![]),
-            ..Default::default()
-        },
-        EntryPatch {
-            insert: Some(vec![entry("one", 3)]),
-            ..Default::default()
-        },
-        EntryPatch {
-            disabled: Some(true),
-            ..Default::default()
-        },
-        EntryPatch {
-            insert: Some(vec![]),
-            disabled: Some(true),
-            ..Default::default()
-        },
-        EntryPatch {
-            id: Some("one:".into()),
-            ..Default::default()
-        },
-    ] {
-        assert!(apply_patches(&base, &[patch]).is_err());
-    }
 }
 
 #[tokio::test]

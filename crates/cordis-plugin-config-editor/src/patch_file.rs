@@ -1,7 +1,6 @@
 //! 磁盘上的 patch 文档（deploy / home）：`version` + `[[patches]]`（完整 [`EntryPatch`]）。
 
-use cordis_loader::{CONFIG_VERSION, ExtensionsConfig};
-use cordis_plugin_include::{EntryPatch, apply_patches};
+use cordis_loader::EntryPatch;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{fs, path::Path};
 
@@ -67,10 +66,15 @@ impl PatchFileDocument {
     }
 
     fn read(path: &Path) -> Result<Self, String> {
-        match fs::read_to_string(path) {
-            Ok(text) if text.trim().is_empty() => Ok(Self::empty()),
-            Ok(text) => {
-                let document: Self = parse_patch_document(path, &text)?;
+        Self::parse(path, &read_source(path)?)
+    }
+
+    pub(crate) fn parse(path: &Path, source: &Option<String>) -> Result<Self, String> {
+        match source {
+            None => Ok(Self::empty()),
+            Some(text) if text.trim().is_empty() => Ok(Self::empty()),
+            Some(text) => {
+                let document: Self = parse_patch_document(path, text)?;
                 if document.version != PATCH_FILE_VERSION {
                     return Err(format!(
                         "不支持的 patch 版本 {}（{}）；当前要求 {PATCH_FILE_VERSION}",
@@ -80,9 +84,16 @@ impl PatchFileDocument {
                 }
                 Ok(document)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::empty()),
-            Err(error) => Err(format!("无法读取 patch {}: {error}", path.display())),
         }
+    }
+}
+
+/// 缺失和空文件的语义均为空层，但在提交检查时需要区分两者。
+pub(crate) fn read_source(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("无法读取 patch {}: {error}", path.display())),
     }
 }
 
@@ -97,15 +108,6 @@ pub async fn load_ordered_patches(paths: &[impl AsRef<Path>]) -> Result<Vec<Entr
         Ok(patches)
     })
     .await
-}
-
-/// 对空根应用 patch 列表，得到生效条目树。
-pub fn compose_entries(patches: &[EntryPatch]) -> Result<ExtensionsConfig, String> {
-    let empty = ExtensionsConfig {
-        version: CONFIG_VERSION,
-        extensions: Vec::new(),
-    };
-    apply_patches(&empty, patches).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -200,7 +202,7 @@ value = 9
         let deploy_patches = load_ordered_patches(&[&deploy]).await.unwrap();
         let mut all = deploy_patches;
         all.extend(PatchFileDocument::load(&home).await.unwrap().patches);
-        let tree = compose_entries(&all).unwrap();
+        let tree = cordis_loader::ExtensionsConfig::from_patches(&all).unwrap();
         assert_eq!(tree.extensions.len(), 1);
         assert_eq!(tree.extensions[0].config["value"].as_integer(), Some(9));
     }
@@ -221,7 +223,7 @@ value = 9
                 ..Default::default()
             },
         ];
-        let tree = compose_entries(&patches).unwrap();
+        let tree = cordis_loader::ExtensionsConfig::from_patches(&patches).unwrap();
         assert!(tree.extensions[0].disabled);
     }
 

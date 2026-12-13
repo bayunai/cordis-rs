@@ -1,16 +1,17 @@
 //! 空根 ∘ deploy ∘ user ∘ home；运行时经根 Include.patches 全量同步。
 
 use crate::{
-    composition::{LayerPatches, layer_error as user_layer_error, read_layer_patches},
-    patch_file::{compose_entries, load_ordered_patches},
-    user_patch::{UserPatchDocument, UserPatchEdit, UserPatchStore},
+    composition::{LayerSnapshot, layer_error as user_layer_error},
+    patch_file::load_ordered_patches,
+    user_patch::{UserPatchEdit, UserPatchStore},
 };
 use cordis_core::FiberState;
 use cordis_loader::{
     ConfigProjectionError, ConfigRevision, ConfigTransaction, EntryId, EntryOptions, Loader,
     LoaderControlError, LoaderError, SourceError, SourceErrorKind,
 };
-use cordis_plugin_include::{EntryPatch, IncludeConfig};
+use cordis_loader::{EntryPatch, ExtensionsConfig};
+use cordis_plugin_include::IncludeConfig;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -116,9 +117,7 @@ impl LayerEngine {
         &self,
         full_path: &str,
     ) -> Result<ConfigEditability, LoaderControlError> {
-        if full_path == self.include_root
-            || !full_path.starts_with(&format!("{}:", self.include_root))
-        {
+        if self.local_id(full_path).is_err() {
             return Ok(ConfigEditability::ReadOnly(
                 ConfigReadOnlyReason::UnmanagedEntry,
             ));
@@ -141,7 +140,11 @@ impl LayerEngine {
             .config_transaction(move |tx| {
                 Box::pin(async move {
                     let snapshot = tx.await_idle().await?;
-                    let deploy = engine.compose_deploy().await?;
+                    let patches = load_ordered_patches(&engine.deploy_patch_paths)
+                        .await
+                        .map_err(user_layer_error)?;
+                    let deploy = ExtensionsConfig::from_patches(&patches)
+                        .map_err(|source| LoaderControlError::Source { source })?;
                     let ownership = ownership_index(&deploy.extensions)?;
                     let prefix = format!("{}:", engine.include_root);
                     let mut out = Vec::new();
@@ -187,21 +190,9 @@ impl LayerEngine {
         tx: &ConfigTransaction,
         full_path: &str,
     ) -> Result<LayeredEntryConfig, LoaderControlError> {
-        let edit = self.store.begin_edit().await.map_err(user_layer_error)?;
-        self.layers_with_edit(tx, &edit, full_path).await
-    }
-
-    async fn layers_with_edit(
-        &self,
-        tx: &ConfigTransaction,
-        edit: &UserPatchEdit,
-        full_path: &str,
-    ) -> Result<LayeredEntryConfig, LoaderControlError> {
         let uneditable = ConfigEditability::ReadOnly(ConfigReadOnlyReason::UnmanagedEntry);
 
-        if full_path == self.include_root
-            || !full_path.starts_with(&format!("{}:", self.include_root))
-        {
+        if self.local_id(full_path).is_err() {
             let snapshot = tx.snapshot_entry_config(full_path).await?;
             return Ok(LayeredEntryConfig {
                 path: snapshot.path,
@@ -218,15 +209,26 @@ impl LayerEngine {
             });
         }
 
+        let edit = self.store.begin_edit().await.map_err(user_layer_error)?;
+        let captured = self.capture(&edit).await?;
+        self.project_layers(tx, &captured, full_path).await
+    }
+
+    async fn capture(&self, edit: &UserPatchEdit) -> Result<LayerSnapshot, LoaderControlError> {
+        LayerSnapshot::capture(edit, &self.deploy_patch_paths, &self.home_patch_path).await
+    }
+
+    async fn project_layers(
+        &self,
+        tx: &ConfigTransaction,
+        captured: &LayerSnapshot,
+        full_path: &str,
+    ) -> Result<LayeredEntryConfig, LoaderControlError> {
         let local = self.local_id(full_path)?;
         let snapshot = tx.snapshot_entry_config(full_path).await?;
-        let document = edit.load().await.map_err(user_layer_error)?;
-        let captured = LayerPatches::read(&self.deploy_patch_paths, &self.home_patch_path).await?;
-        let patches = captured.with_user(&document);
-        // 在使用磁盘配置之前检查所属 Include 已加载声明；后续只使用 captured，
-        // 禁止在校验后再次读取 deploy/home 并套用旧 Factory 的 Schema。
-        self.ensure_captured_layers_current(tx, &patches).await?;
-        let deploy = compose_entries(&captured.deploy).map_err(user_layer_error)?;
+        self.ensure_captured_layers_current(tx, &captured.patches())
+            .await?;
+        let deploy = captured.deploy_tree()?;
         let ownership = ownership_index(&deploy.extensions)?;
         let editability = classify_editability(
             ownership.get(&local).is_some_and(|o| o.group),
@@ -234,10 +236,9 @@ impl LayerEngine {
             ownership.get(&local),
         );
 
-        let user = document.config_for(&local).cloned();
-        let inherited_tree = compose_entries(&captured.with_user(&UserPatchDocument::empty()))
-            .map_err(user_layer_error)?;
-        let inherited_entry = match find_entry(&inherited_tree.extensions, &local)? {
+        let user = captured.user.config_for(&local).cloned();
+        let inherited_tree = captured.inherited_tree()?;
+        let inherited_entry = match inherited_tree.find_entry(&local)? {
             Some(entry) => entry,
             None => {
                 return Ok(LayeredEntryConfig {
@@ -255,14 +256,11 @@ impl LayerEngine {
                 });
             }
         };
-        let effective_entry = compose_entries(&patches)
-            .map_err(user_layer_error)
-            .and_then(|tree| {
-                find_entry(&tree.extensions, &local)?.ok_or_else(|| {
-                    LoaderControlError::EntryNotFound {
-                        path: format!("{}:{local}", self.include_root),
-                    }
-                })
+        let effective_entry = captured
+            .effective_tree()?
+            .find_entry(&local)?
+            .ok_or_else(|| LoaderControlError::EntryNotFound {
+                path: full_path.to_owned(),
             })?;
         if inherited_entry.name != snapshot.factory || effective_entry.name != snapshot.factory {
             return Err(self.layer_conflict());
@@ -300,17 +298,20 @@ impl LayerEngine {
         if full_path == self.include_root {
             return Err(LoaderControlError::ConfigNotEditable);
         }
-        let local = self.local_id(full_path)?;
+        let local = self
+            .local_id(full_path)
+            .map_err(|_| LoaderControlError::ConfigNotEditable)?;
         let engine = self.clone();
         let full_path = full_path.to_owned();
         self.loader
             .config_transaction(move |tx| {
                 Box::pin(async move {
                     let edit = engine.store.begin_edit().await.map_err(user_layer_error)?;
-                    let base_entry = engine
-                        .read_deploy_entry(&local)
-                        .await
-                        .map_err(editability_error)?;
+                    let captured = engine.capture(&edit).await?;
+                    let base_entry = captured
+                        .deploy_tree()?
+                        .find_entry(&local)?
+                        .ok_or(LoaderControlError::ConfigNotEditable)?;
                     let current = tx.snapshot_entry_config(&full_path).await?;
                     let factory = current.factory.clone();
                     let next_disabled = !enabled;
@@ -319,26 +320,28 @@ impl LayerEngine {
                     } else {
                         Some(next_disabled)
                     };
-                    let previous = edit.load().await.map_err(user_layer_error)?;
-                    engine.ensure_layers_current(tx, &previous).await?;
-                    let mut document = previous.clone();
+                    engine
+                        .ensure_captured_layers_current(tx, &captured.patches())
+                        .await?;
+                    let mut document = captured.user.clone();
                     document.upsert_disabled(&local, &factory, override_disabled);
-                    let composed = engine.compose_full(&document).await?;
-                    if find_entry(&composed.extensions, &local)?
+                    let candidate = captured.with_user(document);
+                    let composed = candidate.effective_tree()?;
+                    if composed
+                        .find_entry(&local)?
                         .is_none_or(|entry| entry.disabled != next_disabled)
                     {
                         return Err(LoaderControlError::ConfigNotEditable);
                     }
-                    edit.store(&document).await.map_err(user_layer_error)?;
-                    if let Err(error) = engine
-                        .apply_include_patches(tx, &document, enabled.then_some(full_path.as_str()))
+                    engine
+                        .commit_candidate(
+                            tx,
+                            &edit,
+                            &captured,
+                            &candidate,
+                            enabled.then_some(full_path.as_str()),
+                        )
                         .await
-                    {
-                        return Err(engine
-                            .restore_user_after_failure(&edit, &previous, error)
-                            .await);
-                    }
-                    Ok(())
                 })
             })
             .await
@@ -353,42 +356,38 @@ impl LayerEngine {
         if full_path == self.include_root {
             return Err(LoaderControlError::ConfigNotEditable);
         }
-        let local = self.local_id(full_path)?;
+        let local = self
+            .local_id(full_path)
+            .map_err(|_| LoaderControlError::ConfigNotEditable)?;
         let engine = self.clone();
         let full_path = full_path.to_owned();
         self.loader
             .config_transaction(move |tx| {
                 Box::pin(async move {
                     let edit = engine.store.begin_edit().await.map_err(user_layer_error)?;
-                    let base_entry = engine
-                        .read_deploy_entry(&local)
-                        .await
-                        .map_err(editability_error)?;
+                    let captured = engine.capture(&edit).await?;
+                    let base_entry = captured
+                        .deploy_tree()?
+                        .find_entry(&local)?
+                        .ok_or(LoaderControlError::ConfigNotEditable)?;
                     let current = tx.snapshot_entry_config(&full_path).await?;
                     if expected != current.revision {
                         return Err(LoaderControlError::ConfigRevisionConflict);
                     }
                     let factory = current.factory.clone();
-                    let needs_explicit_prepare = tx
-                        .await_idle()
-                        .await?
-                        .entry(&full_path)
-                        .map(|entry| entry.state != Some(cordis_core::FiberState::Active))
-                        .unwrap_or(true);
-                    if needs_explicit_prepare {
-                        tx.prepare_entry_config(&factory, &next_effective)?;
-                    }
-                    let previous = edit.load().await.map_err(user_layer_error)?;
-                    engine.ensure_layers_current(tx, &previous).await?;
-                    let mut document = previous.clone();
+                    engine
+                        .ensure_captured_layers_current(tx, &captured.patches())
+                        .await?;
+                    let mut document = captured.user.clone();
                     if next_effective == base_entry.config {
                         document.upsert_config(&local, &factory, None);
                     } else {
                         document.upsert_config(&local, &factory, Some(next_effective.clone()));
                     }
                     // 更高层 home 盖住则拒绝写入（对齐 DSH）。
-                    let composed = engine.compose_full(&document).await?;
-                    let after = find_entry(&composed.extensions, &local)?.ok_or_else(|| {
+                    let candidate = captured.with_user(document);
+                    let composed = candidate.effective_tree()?;
+                    let after = composed.find_entry(&local)?.ok_or_else(|| {
                         LoaderControlError::EntryNotFound {
                             path: format!("{}:{local}", engine.include_root),
                         }
@@ -396,49 +395,55 @@ impl LayerEngine {
                     if after.config != next_effective {
                         return Err(LoaderControlError::ConfigNotEditable);
                     }
-                    edit.store(&document).await.map_err(user_layer_error)?;
-                    if let Err(error) = engine.apply_include_patches(tx, &document, None).await {
-                        return Err(engine
-                            .restore_user_after_failure(&edit, &previous, error)
-                            .await);
-                    }
-                    engine.layers_with_edit(tx, &edit, &full_path).await
+                    tx.prepare_entry_config(&factory, &next_effective)?;
+                    engine
+                        .commit_candidate(tx, &edit, &captured, &candidate, None)
+                        .await?;
+                    engine.project_layers(tx, &candidate, &full_path).await
                 })
             })
             .await
     }
 
-    async fn runtime_patches(
+    async fn commit_candidate(
         &self,
-        user: &UserPatchDocument,
-    ) -> Result<Vec<EntryPatch>, LoaderControlError> {
-        read_layer_patches(&self.deploy_patch_paths, user, &self.home_patch_path).await
-    }
-
-    async fn compose_full(
-        &self,
-        user: &UserPatchDocument,
-    ) -> Result<cordis_loader::ExtensionsConfig, LoaderControlError> {
-        compose_entries(&self.runtime_patches(user).await?).map_err(user_layer_error)
-    }
-
-    async fn compose_deploy(&self) -> Result<cordis_loader::ExtensionsConfig, LoaderControlError> {
-        let patches = load_ordered_patches(&self.deploy_patch_paths)
+        tx: &ConfigTransaction,
+        edit: &UserPatchEdit,
+        previous: &LayerSnapshot,
+        candidate: &LayerSnapshot,
+        required: Option<&str>,
+    ) -> Result<(), LoaderControlError> {
+        let (mut include, revision) = self.include_config(tx).await?;
+        if include.patches != previous.patches() {
+            return Err(self.layer_conflict());
+        }
+        include.patches = candidate.patches();
+        let published = candidate.publish(edit).await?;
+        if let Err(error) = self
+            .apply_include_patches(tx, include, revision, required)
             .await
-            .map_err(user_layer_error)?;
-        compose_entries(&patches).map_err(user_layer_error)
+        {
+            return match published.restore(edit).await {
+                Ok(()) => Err(map_form_edit_error(error)),
+                Err(restore_error) => Err(LoaderControlError::Source {
+                    source: SourceError::new(
+                        SourceErrorKind::Io,
+                        format!("配置应用失败：{error}；恢复 user 配置也失败：{restore_error}"),
+                    ),
+                }),
+            };
+        }
+        Ok(())
     }
 
     async fn apply_include_patches(
         &self,
         tx: &ConfigTransaction,
-        document: &UserPatchDocument,
+        include: IncludeConfig,
+        revision: ConfigRevision,
         required: Option<&str>,
     ) -> Result<(), LoaderControlError> {
-        let (mut include, revision) = self.include_config(tx).await?;
-        let patches = self.runtime_patches(document).await?;
         // 即便声明未变，之前失败的来源绑定仍可能需要协调；交给 Loader 判断。
-        include.patches = patches;
         let config = toml::Value::try_from(&include)
             .map_err(|_| user_layer_error("无法序列化 Include 配置以同步 patches".into()))?;
         match required {
@@ -454,32 +459,6 @@ impl LayerEngine {
         .map_err(map_form_edit_error)?;
         tx.await_idle().await.map_err(map_form_edit_error)?;
         Ok(())
-    }
-
-    async fn restore_user_after_failure(
-        &self,
-        edit: &UserPatchEdit,
-        previous: &UserPatchDocument,
-        error: LoaderControlError,
-    ) -> LoaderControlError {
-        match edit.store(previous).await {
-            Ok(()) => map_form_edit_error(error),
-            Err(restore_error) => LoaderControlError::Source {
-                source: SourceError::new(
-                    SourceErrorKind::Io,
-                    format!("配置应用失败：{error}；恢复 user 配置也失败：{restore_error}"),
-                ),
-            },
-        }
-    }
-
-    async fn ensure_layers_current(
-        &self,
-        tx: &ConfigTransaction,
-        user: &UserPatchDocument,
-    ) -> Result<(), LoaderControlError> {
-        self.ensure_captured_layers_current(tx, &self.runtime_patches(user).await?)
-            .await
     }
 
     async fn ensure_captured_layers_current(
@@ -505,8 +484,12 @@ impl LayerEngine {
             .config_transaction(move |tx| {
                 Box::pin(async move {
                     let edit = engine.store.begin_edit().await.map_err(user_layer_error)?;
-                    let document = edit.load().await.map_err(user_layer_error)?;
-                    engine.apply_include_patches(tx, &document, None).await
+                    let snapshot = engine.capture(&edit).await?;
+                    let (mut include, revision) = engine.include_config(tx).await?;
+                    include.patches = snapshot.patches();
+                    engine
+                        .apply_include_patches(tx, include, revision, None)
+                        .await
                 })
             })
             .await
@@ -526,17 +509,11 @@ impl LayerEngine {
         Ok((config, snapshot.revision))
     }
 
-    async fn read_deploy_entry(&self, local: &str) -> Result<EntryOptions, LoaderControlError> {
-        let tree = self.compose_deploy().await?;
-        find_entry(&tree.extensions, local)?.ok_or_else(|| LoaderControlError::EntryNotFound {
-            path: format!("{}:{local}", self.include_root),
-        })
-    }
-
     fn local_id(&self, full_path: &str) -> Result<String, LoaderControlError> {
         let prefix = format!("{}:", self.include_root);
         full_path
             .strip_prefix(&prefix)
+            .filter(|id| !id.is_empty() && !id.contains(':'))
             .map(str::to_owned)
             .ok_or_else(|| LoaderControlError::EntryNotFound {
                 path: full_path.into(),
@@ -597,30 +574,6 @@ fn classify_editability(
     match owned {
         Some(owner) if owner.name == factory => ConfigEditability::Editable,
         _ => ConfigEditability::ReadOnly(ConfigReadOnlyReason::UnmanagedEntry),
-    }
-}
-
-fn find_entry(
-    entries: &[EntryOptions],
-    id: &str,
-) -> Result<Option<EntryOptions>, LoaderControlError> {
-    for entry in entries {
-        if entry.id == id {
-            return Ok(Some(entry.clone()));
-        }
-        if entry.group
-            && let Some(found) = find_entry(&entry.children()?, id)?
-        {
-            return Ok(Some(found));
-        }
-    }
-    Ok(None)
-}
-
-fn editability_error(error: LoaderControlError) -> LoaderControlError {
-    match error {
-        LoaderControlError::EntryNotFound { .. } => LoaderControlError::ConfigNotEditable,
-        other => other,
     }
 }
 

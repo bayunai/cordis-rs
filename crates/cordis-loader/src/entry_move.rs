@@ -1,5 +1,6 @@
 //! 在一个取消安全的控制操作中协调两棵树的归属、释放和写回。
 use super::*;
+use crate::config::edit::{find_entry, move_local, patch_entry};
 use crate::{SourceError, SourceErrorKind};
 use std::sync::atomic::Ordering;
 

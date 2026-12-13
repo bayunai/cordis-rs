@@ -2,6 +2,7 @@
 
 use async_trait::async_trait;
 use cordis_core::{Context, CoreError, Fiber, FiberState, Plugin, Runtime};
+use cordis_loader::EntryPatch;
 use cordis_loader::{
     EntryOptions, ExtensionCatalog, ExtensionFactory, LOADER, LoaderError, LoaderPlugin,
     PreparedExtension,
@@ -10,7 +11,7 @@ use cordis_plugin_config_editor::{
     CONFIG_EDITOR, ConfigEditorConfig, ConfigEditorPlugin, PATCH_FILE_VERSION, PatchFileDocument,
     prepare_root_include,
 };
-use cordis_plugin_include::{EntryPatch, IncludeFactory, include_root_entry};
+use cordis_plugin_include::{IncludeFactory, include_root_entry};
 use cordis_plugin_plugin_manager::{PLUGIN_MANAGER, PluginManagerPlugin};
 use cordis_plugin_settings::{ConfigOperation, SETTINGS, SettingsPlugin};
 use schemars::JsonSchema;

@@ -1,5 +1,6 @@
-use crate::{IncludeConfig, apply_patches, codec::Format};
+use crate::{IncludeConfig, codec::Format};
 use cordis_core::{ConfigKey, Context, CoreError, Logger};
+use cordis_loader::apply_patches;
 use cordis_loader::{
     CONFIG_VERSION, EntryTreeSource, ExtensionsConfig, SourceDocument, SourceError,
     SourceErrorKind, SourceRevision,

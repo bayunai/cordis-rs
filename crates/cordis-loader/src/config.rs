@@ -1,8 +1,15 @@
 //! 来源无关的 v3 EntryTree 配置合同；格式编解码由来源提供方负责。
 
-use crate::{catalog::ExtensionCatalog, error::LoaderError};
+pub(crate) mod edit;
+mod patch;
+mod validate;
+
+pub use edit::EntryUpdate;
+pub use patch::{EntryPatch, apply_patches};
+
+use crate::error::LoaderError;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 pub const CONFIG_VERSION: u32 = 3;
 pub const GROUP_NAME: &str = "cordis:group";
@@ -99,126 +106,16 @@ impl EntryOptions {
         self.config
             .clone()
             .try_into()
-            .map_err(|error| LoaderError::InvalidEntry {
+            .map_err(|_| LoaderError::InvalidEntry {
                 path: self.id.clone(),
-                message: format!("Group config 必须是条目数组: {error}"),
+                message: "Group config 必须是合法条目数组".into(),
             })
     }
     pub(crate) fn set_children(&mut self, children: Vec<EntryOptions>) -> Result<(), LoaderError> {
-        self.config =
-            toml::Value::try_from(children).map_err(|error| LoaderError::InvalidEntry {
-                path: self.id.clone(),
-                message: error.to_string(),
-            })?;
+        self.config = toml::Value::try_from(children).map_err(|_| LoaderError::InvalidEntry {
+            path: self.id.clone(),
+            message: "无法表示 Group 子条目".into(),
+        })?;
         Ok(())
-    }
-}
-
-impl ExtensionsConfig {
-    pub fn validate(&self, catalog: &ExtensionCatalog) -> Result<(), LoaderError> {
-        ensure_version(self.version)?;
-        validate_entries(&self.extensions, catalog, &mut HashSet::new())
-    }
-}
-
-fn validate_entries(
-    entries: &[EntryOptions],
-    catalog: &ExtensionCatalog,
-    seen: &mut HashSet<String>,
-) -> Result<(), LoaderError> {
-    for entry in entries {
-        let path = entry.id.clone();
-        if entry.id.is_empty() || entry.id.contains(':') {
-            return Err(LoaderError::InvalidEntry {
-                path,
-                message: "id 不得为空或包含 ':'".into(),
-            });
-        }
-        if !seen.insert(entry.id.clone()) {
-            return Err(LoaderError::DuplicateEntry { path });
-        }
-        validate_inject(entry, catalog, &path)?;
-        validate_isolate(entry, catalog, &path)?;
-        if entry.group {
-            if entry.name != GROUP_NAME {
-                return Err(LoaderError::InvalidEntry {
-                    path,
-                    message: format!("Group 的 name 必须为 `{GROUP_NAME}`"),
-                });
-            }
-            validate_entries(&entry.children()?, catalog, seen)?;
-        } else if entry.name == GROUP_NAME {
-            return Err(LoaderError::InvalidEntry {
-                path,
-                message: format!("`{GROUP_NAME}` 必须设置 group = true"),
-            });
-        } else if !catalog.contains(&entry.name) {
-            return Err(LoaderError::UnknownFactory {
-                instance: path,
-                factory: entry.name.clone(),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn validate_inject(
-    entry: &EntryOptions,
-    catalog: &ExtensionCatalog,
-    path: &str,
-) -> Result<(), LoaderError> {
-    let Some(inject) = &entry.inject else {
-        return Ok(());
-    };
-    match inject {
-        InjectConfig::List(ids) => {
-            for id in ids {
-                catalog.validate_injection(id, None, path)?;
-            }
-        }
-        InjectConfig::Map(values) => {
-            for (id, value) in values {
-                catalog.validate_injection(id, Some(value), path)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_isolate(
-    entry: &EntryOptions,
-    catalog: &ExtensionCatalog,
-    path: &str,
-) -> Result<(), LoaderError> {
-    let Some(isolate) = &entry.isolate else {
-        return Ok(());
-    };
-    for (id, value) in isolate {
-        match value {
-            IsolateValue::Flag(true) => {}
-            IsolateValue::Flag(false) => {
-                return Err(LoaderError::InvalidEntry {
-                    path: path.into(),
-                    message: format!("isolate.{id} 仅允许 true 或非空字符串，不能为 false"),
-                });
-            }
-            IsolateValue::Name(name) if name.is_empty() => {
-                return Err(LoaderError::InvalidEntry {
-                    path: path.into(),
-                    message: format!("isolate.{id} 的命名标签不得为空"),
-                });
-            }
-            IsolateValue::Name(_) => {}
-        }
-        catalog.validate_isolation(id, path)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn ensure_version(version: u32) -> Result<(), LoaderError> {
-    if version == CONFIG_VERSION {
-        Ok(())
-    } else {
-        Err(LoaderError::UnsupportedVersion { found: version })
     }
 }
