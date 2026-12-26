@@ -29,17 +29,6 @@ struct AncestorNode {
     parent: Option<Arc<AncestorNode>>,
 }
 
-fn lineage_contains(lineage: &Option<Arc<AncestorNode>>, id: u64) -> bool {
-    let mut current = lineage.as_ref();
-    while let Some(node) = current {
-        if node.id == id {
-            return true;
-        }
-        current = node.parent.as_ref();
-    }
-    false
-}
-
 pub(super) struct EffectScopeInner {
     pub(super) id: u64,
     pub(super) name: String,
@@ -135,8 +124,14 @@ impl EffectScope {
             .upgrade()
     }
 
+    /// 从最近的逻辑父级向上遍历；释放时解除父子挂载不会改变这条链。
+    pub(crate) fn ancestor_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        std::iter::successors(self.inner.lineage.as_deref(), |node| node.parent.as_deref())
+            .map(|node| node.id)
+    }
+
     pub(crate) fn contains(&self, other: &Self) -> bool {
-        self.ptr_eq(other) || lineage_contains(&other.inner.lineage, self.id())
+        self.ptr_eq(other) || other.ancestor_ids().any(|id| id == self.id())
     }
 
     pub(crate) fn begin_execution(&self) -> Result<ExecutionGuard, CoreError> {
@@ -166,11 +161,7 @@ impl EffectScope {
 
     /// 两 Scope 是否属于同一 Effect 树（自身或互为祖先；不依赖 live parent 弱引用）。
     pub(crate) fn is_same_tree_as(&self, other: &Self) -> bool {
-        if self.ptr_eq(other) {
-            return true;
-        }
-        lineage_contains(&self.inner.lineage, other.inner.id)
-            || lineage_contains(&other.inner.lineage, self.inner.id)
+        self.contains(other) || other.contains(self)
     }
 
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {

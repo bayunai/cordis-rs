@@ -110,7 +110,8 @@ fn waiting_consumers(
     scope: &EffectScope,
     retiring_only: bool,
 ) -> Vec<EffectScope> {
-    let consumer_owners = upstream_owners(state, scope);
+    let mut consumer_owners = HashSet::new();
+    collect_upstream_owners(state, scope, &mut consumer_owners, &mut Vec::new());
     let retiring = state
         .providers
         .values()
@@ -134,26 +135,27 @@ fn waiting_consumers(
 }
 
 /// Direct and transitive consumers are drainable branches of their upstream providers.
-fn upstream_owners(state: &RegistryState, scope: &EffectScope) -> HashSet<u64> {
-    let mut owners = HashSet::new();
-    let mut pending = vec![scope.clone()];
-    let mut visited = HashSet::new();
-    while let Some(scope) = pending.pop() {
-        if !visited.insert(scope.id()) {
-            continue;
-        }
-        for binding in state
-            .bindings
-            .values()
-            .filter(|binding| binding.consumer.contains(&scope))
-        {
+fn collect_upstream_owners<'a>(
+    state: &'a RegistryState,
+    scope: &'a EffectScope,
+    owners: &mut HashSet<u64>,
+    pending: &mut Vec<&'a EffectScope>,
+) {
+    owners.clear();
+    pending.push(scope);
+    while let Some(current) = pending.pop() {
+        // 每轮执行以消费 Scope ID 登记；子资源也继承祖先的消费关系。
+        for id in std::iter::once(current.id()).chain(current.ancestor_ids()) {
+            let Some(binding) = state.bindings.get(&id) else {
+                continue;
+            };
             for (_, owner) in &binding.providers {
-                owners.insert(owner.id());
-                pending.push(owner.clone());
+                if owners.insert(owner.id()) {
+                    pending.push(owner);
+                }
             }
         }
     }
-    owners
 }
 
 fn reaches(state: &RegistryState, start: &EffectScope, target: &EffectScope) -> bool {
@@ -171,35 +173,63 @@ fn reaches(state: &RegistryState, start: &EffectScope, target: &EffectScope) -> 
     false
 }
 
-/// Adding one binding can introduce an inherited cycle away from that binding's owner.
-fn dependency_cycle(state: &RegistryState) -> Option<Vec<u64>> {
+/// 只在本次判环期间按 Provider 所属 Scope 汇总消费者。
+fn wait_graph(state: &RegistryState) -> HashMap<u64, Vec<u64>> {
     let mut scopes = state
         .effects
         .values()
-        .map(|effect| (effect.scope.id(), effect.scope.clone()))
+        .map(|effect| (effect.scope.id(), &effect.scope))
         .collect::<HashMap<_, _>>();
+    let mut consumers: HashMap<u64, Vec<u64>> = HashMap::new();
     for binding in state.bindings.values() {
-        scopes.insert(binding.consumer.id(), binding.consumer.clone());
+        let id = binding.consumer.id();
+        scopes.insert(id, &binding.consumer);
         for (_, owner) in &binding.providers {
-            scopes.insert(owner.id(), owner.clone());
+            scopes.insert(owner.id(), owner);
+            consumers.entry(owner.id()).or_default().push(id);
         }
     }
-    let edges = scopes
-        .values()
-        .map(|scope| {
-            let mut next = waiting_consumers(state, scope, false)
-                .into_iter()
-                .map(|scope| scope.id())
-                .collect::<HashSet<_>>();
-            next.extend(
-                scopes
-                    .values()
-                    .filter(|child| child.id() != scope.id() && scope.contains(child))
-                    .map(|child| child.id()),
-            );
-            (scope.id(), next.into_iter().collect::<Vec<_>>())
-        })
-        .collect::<HashMap<_, _>>();
+
+    let mut edges: HashMap<_, Vec<u64>> = scopes.keys().map(|&id| (id, Vec::new())).collect();
+    let mut upstream = HashSet::new();
+    let mut pending = Vec::new();
+    for (&id, &scope) in &scopes {
+        // 自身和所有在图中的祖先都要等待本 Scope 提供的服务被消费完毕。
+        let direct = consumers.get(&id).map(Vec::as_slice).unwrap_or_default();
+        edges.get_mut(&id).expect("scope").extend_from_slice(direct);
+        for ancestor in scope.ancestor_ids() {
+            if let Some(next) = edges.get_mut(&ancestor) {
+                next.push(id);
+                next.extend_from_slice(direct);
+            }
+        }
+
+        // 祖先的服务还保护其他资源分支。直接或传递消费该服务的分支可自行释放。
+        if scope
+            .ancestor_ids()
+            .any(|parent| consumers.contains_key(&parent))
+        {
+            collect_upstream_owners(state, scope, &mut upstream, &mut pending);
+            let next = edges.get_mut(&id).expect("scope");
+            for parent in scope.ancestor_ids() {
+                if let Some(users) = consumers.get(&parent)
+                    && !upstream.contains(&parent)
+                {
+                    next.extend_from_slice(users);
+                }
+            }
+        }
+    }
+    for next in edges.values_mut() {
+        next.sort_unstable();
+        next.dedup();
+    }
+    edges
+}
+
+/// Adding one binding can introduce an inherited cycle away from that binding's owner.
+fn dependency_cycle(state: &RegistryState) -> Option<Vec<u64>> {
+    let edges = wait_graph(state);
     fn visit(
         id: u64,
         edges: &HashMap<u64, Vec<u64>>,
@@ -224,10 +254,84 @@ fn dependency_cycle(state: &RegistryState) -> Option<Vec<u64>> {
         None
     }
     let mut done = HashSet::new();
-    for id in scopes.keys() {
+    for id in edges.keys() {
         if let Some(cycle) = visit(*id, &edges, &mut done, &mut Vec::new()) {
             return Some(cycle);
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_graph_preserves_inherited_edges_and_consumer_exemptions() {
+        let registry = Registry::new();
+        let root = EffectScope::root(tokio::runtime::Handle::current());
+        let resource = root.child_named("unregistered").child_named("resource");
+        let consumer = root.child_named("consumer");
+        let nested = consumer.child_named("nested");
+        let other = EffectScope::root(tokio::runtime::Handle::current());
+        for scope in [&resource, &nested] {
+            registry
+                .register_effect(
+                    scope.id(),
+                    scope.name().to_owned(),
+                    scope.parent_id(),
+                    None,
+                    None,
+                    scope,
+                )
+                .unwrap();
+        }
+        let mut state = registry.state.lock().unwrap();
+        state.bindings.insert(
+            consumer.id(),
+            DependencyBinding {
+                consumer: consumer.clone(),
+                providers: vec![(1, root.clone()), (2, root.clone())],
+            },
+        );
+        state.bindings.insert(
+            other.id(),
+            DependencyBinding {
+                consumer: other.clone(),
+                providers: vec![(3, consumer.clone())],
+            },
+        );
+
+        let graph = wait_graph(&state);
+        assert_eq!(graph[&resource.id()], [consumer.id()]);
+        assert_eq!(graph[&nested.id()], [other.id()]);
+        assert!(dependency_cycle(&state).is_none());
+
+        // 新消费者自身免于等待根服务的其他消费者，所在资源分支仍需等待。
+        let child = resource.child_named("child");
+        state.bindings.insert(
+            child.id(),
+            DependencyBinding {
+                consumer: child.clone(),
+                providers: vec![(1, root.clone())],
+            },
+        );
+        let graph = wait_graph(&state);
+        let scopes = [&root, &resource, &consumer, &nested, &other, &child];
+        for scope in scopes {
+            let mut expected = waiting_consumers(&state, scope, false)
+                .iter()
+                .map(EffectScope::id)
+                .collect::<Vec<_>>();
+            expected.extend(
+                scopes
+                    .into_iter()
+                    .filter(|node| !scope.ptr_eq(node) && scope.contains(node))
+                    .map(EffectScope::id),
+            );
+            expected.sort_unstable();
+            expected.dedup();
+            assert_eq!(graph[&scope.id()], expected);
+        }
+    }
 }
