@@ -14,7 +14,8 @@ use crate::{
 use async_trait::async_trait;
 use cordis_core::{Context, CoreError, FiberState, Plugin, PluginDefinition, ServiceId};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, HashMap},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex,
@@ -1132,6 +1133,14 @@ pub(crate) fn postorder_among(
     mounted: &BTreeMap<EntryId, RuntimeEntry>,
 ) -> Vec<EntryId> {
     let mut result: Vec<_> = paths.iter().cloned().collect();
+    if result.len() < 2 {
+        return result;
+    }
+    let positions: HashMap<_, _> = current_order
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (id, index))
+        .collect();
     let depth = |path: &EntryId| {
         let mut depth = 0;
         let mut parent = mounted.get(path).and_then(|entry| entry.parent.as_ref());
@@ -1141,18 +1150,8 @@ pub(crate) fn postorder_among(
         }
         depth
     };
-    // Group 深度来自真实 parent；失败协调中尚未发布 order 的节点也正确后序释放。
-    result.sort_by(|left, right| {
-        depth(right)
-            .cmp(&depth(left))
-            .then_with(|| {
-                current_order
-                    .iter()
-                    .position(|id| id == right)
-                    .cmp(&current_order.iter().position(|id| id == left))
-            })
-            .then_with(|| left.cmp(right))
-    });
+    // 先深后浅，同层逆序。稳定排序让尚未发布位置的同层节点保留 BTreeSet 的 ID 升序。
+    result.sort_by_cached_key(|id| Reverse((depth(id), positions.get(id).copied())));
     result
 }
 
@@ -1203,6 +1202,52 @@ impl Plugin for ConfiguredPlugin {
 mod tests {
     use super::*;
     use cordis_core::Runtime;
+
+    #[tokio::test]
+    async fn postorder_preserves_group_depth_and_unpublished_sibling_order() {
+        let runtime = Runtime::new().unwrap();
+        let mut mounted = BTreeMap::new();
+        for (id, parent) in [
+            ("root", None),
+            ("first", Some("root")),
+            ("second", Some("root")),
+            ("unpublished-b", Some("root")),
+            ("unpublished-a", Some("root")),
+            ("deep", Some("first")),
+        ] {
+            mounted.insert(
+                EntryId::from(id),
+                RuntimeEntry {
+                    parent: parent.map(EntryId::from),
+                    name: "cordis:group".into(),
+                    group: true,
+                    enabled: true,
+                    definition_id: crate::GROUP_DEFINITION.id(),
+                    fiber: None,
+                    context: runtime.root(),
+                    factory: None,
+                    options: EntryOptions::group(id, vec![]).unwrap(),
+                    binding: None,
+                    resolved: None,
+                },
+            );
+        }
+        let paths = mounted.keys().cloned().collect();
+        let order = ["root", "first", "second"].map(EntryId::from);
+        assert_eq!(
+            postorder_among(&paths, &order, &mounted),
+            [
+                "deep",
+                "second",
+                "first",
+                "unpublished-a",
+                "unpublished-b",
+                "root"
+            ]
+            .map(EntryId::from)
+        );
+        runtime.shutdown().await.unwrap();
+    }
 
     struct FailedParent;
     #[async_trait]

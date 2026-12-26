@@ -254,6 +254,11 @@ impl Registry {
             {
                 continue;
             }
+            // 只在可调度状态下解析依赖。释放状态锁后再进入 Registry，避免锁顺序反转。
+            let state = *fiber.state.lock().expect("state");
+            if !matches!(state, FiberState::Active | FiberState::Pending) {
+                continue;
+            }
             let deps = fiber.dependencies.lock().expect("deps").clone();
             let resolved = fiber.resolved_providers.lock().expect("providers").clone();
             let providers = {
@@ -262,22 +267,24 @@ impl Registry {
                 };
                 provider_ids(&state, &fiber.context, &deps)
             };
-            let state = *fiber.state.lock().expect("state");
-            if state == FiberState::Active
-                && (resolved != providers
-                    || fiber
-                        .ownership
-                        .lock()
-                        .expect("ownership")
-                        .live_scope()
-                        .is_some_and(|scope| scope.is_disposed()))
-            {
-                unload.push(fiber);
-                continue;
-            }
-            let deps_ready = providers.len() == deps.len();
-            if state == FiberState::Pending && deps_ready {
-                activate.push(fiber);
+            let batch = match state {
+                FiberState::Pending if providers.len() == deps.len() => &mut activate,
+                FiberState::Active
+                    if resolved != providers
+                        || fiber
+                            .ownership
+                            .lock()
+                            .expect("ownership")
+                            .live_scope()
+                            .is_some_and(|scope| scope.is_disposed()) =>
+                {
+                    &mut unload
+                }
+                _ => continue,
+            };
+            // 只对候选操作复核状态；并发重启或替换结束时会再次触发重算。
+            if *fiber.state.lock().expect("state") == state {
+                batch.push(fiber);
             }
         }
         (unload, activate)
