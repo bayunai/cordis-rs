@@ -168,6 +168,43 @@ async fn provider_removal_disposes_consumer_and_reactivation_rebuilds_it() {
 }
 
 #[tokio::test]
+async fn mixed_dependency_lengths_only_reactivate_affected_consumers() {
+    let runtime = runtime();
+    let root = runtime.root();
+    root.provide(NUMBER, Number(1)).unwrap();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let observed = starts.clone();
+    let single = root
+        .inject([NUMBER.id()], move |_, _| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            async { Ok(()) }
+        })
+        .unwrap();
+    let pair = root
+        .inject([NUMBER.id(), DERIVED.id()], |services, _| async move {
+            assert_eq!(services.get(NUMBER)?.0, 1);
+            assert_eq!(services.get(DERIVED)?.0, 2);
+            Ok(())
+        })
+        .unwrap();
+
+    for _ in 0..2 {
+        runtime.settle().await;
+        assert_eq!(single.state(), FiberState::Active);
+        assert_eq!(pair.state(), FiberState::Pending);
+        let provider = root.effect().unwrap();
+        provider.provide(DERIVED, Number(2)).unwrap();
+        runtime.settle().await;
+        assert_eq!(pair.state(), FiberState::Active);
+        provider.dispose_wait().await.unwrap();
+    }
+    runtime.settle().await;
+    assert_eq!(pair.state(), FiberState::Pending);
+    assert_eq!(single.state(), FiberState::Active);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn rejects_conflicts_and_type_mismatch() {
     let runtime = runtime();
     let root = runtime.root();

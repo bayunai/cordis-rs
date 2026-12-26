@@ -7,7 +7,7 @@ use crate::{
     callback_context::in_user_lifecycle_callback,
     fiber::{FiberInner, FiberState},
     registry::Registry,
-    service::resolver::provider_ids,
+    service::resolver::resolve_provider_ids_into,
 };
 use std::sync::{Arc, atomic::Ordering};
 use tokio::task::JoinHandle;
@@ -239,6 +239,10 @@ impl Registry {
 
         let mut unload = Vec::new();
         let mut activate = Vec::new();
+        // 同一批次复用容量，快照仍在各自的锁内复制，解析时不持有 Fiber 锁。
+        let mut deps = Vec::new();
+        let mut resolved = Vec::new();
+        let mut providers = Vec::new();
         for fiber in fibers {
             if fiber.disposed.load(Ordering::Acquire) {
                 continue;
@@ -259,14 +263,16 @@ impl Registry {
             if !matches!(state, FiberState::Active | FiberState::Pending) {
                 continue;
             }
-            let deps = fiber.dependencies.lock().expect("deps").clone();
-            let resolved = fiber.resolved_providers.lock().expect("providers").clone();
-            let providers = {
+            deps.clone_from(&fiber.dependencies.lock().expect("deps"));
+            if state == FiberState::Active {
+                resolved.clone_from(&fiber.resolved_providers.lock().expect("providers"));
+            }
+            {
                 let Ok(state) = self.state.lock() else {
                     continue;
                 };
-                provider_ids(&state, &fiber.context, &deps)
-            };
+                resolve_provider_ids_into(&state, &fiber.context, &deps, &mut providers);
+            }
             let batch = match state {
                 FiberState::Pending if providers.len() == deps.len() => &mut activate,
                 FiberState::Active

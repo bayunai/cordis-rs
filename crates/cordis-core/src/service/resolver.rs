@@ -97,17 +97,19 @@ pub(crate) fn resolve_provider_state<'a>(
     }
 }
 
-pub(crate) fn provider_ids(
+pub(crate) fn resolve_provider_ids_into(
     state: &RegistryState,
     context: &Context,
     keys: &[ServiceId],
-) -> Vec<ProviderRevision> {
-    keys.iter()
-        .filter_map(|key| {
-            resolve_provider(state, context, *key).map(|provider| ProviderRevision {
+    providers: &mut Vec<ProviderRevision>,
+) {
+    providers.clear();
+    for &key in keys {
+        if let Some(provider) = resolve_provider(state, context, key) {
+            providers.push(ProviderRevision {
                 id: provider.id,
                 availability_revision: provider.availability_revision,
-            })
-        })
-        .collect()
+            });
+        }
+    }
 }
