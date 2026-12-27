@@ -670,3 +670,104 @@ async fn emit_filter_failure_stops_dispatch_and_preserves_prior_errors() {
     assert!(errors[1].error.to_string().contains("filter"));
     assert!(recorder.is_empty());
 }
+
+#[tokio::test]
+async fn mixed_scope_emit_keeps_one_order_for_prepend_and_registration() {
+    let runtime = runtime();
+    let root = runtime.root();
+    let sibling = root.extend().unwrap();
+    let emitter = root.extend().unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    for (ctx, options, label) in [
+        (&root, ListenOptions::new(), "ancestor"),
+        (&sibling, ListenOptions::new().global(), "global"),
+        (&emitter, ListenOptions::new(), "local"),
+        (
+            &sibling,
+            ListenOptions::new().global().prepend(),
+            "global-first",
+        ),
+        (&root, ListenOptions::new().prepend().once(), "once-first"),
+        (&sibling, ListenOptions::new().prepend(), "hidden"),
+    ] {
+        let order = order.clone();
+        ctx.on_with_options(PING, options, move |_| {
+            order.lock().unwrap().push(label);
+            Ok(())
+        })
+        .unwrap();
+    }
+    emitter.emit(PING, &Ping(1)).unwrap();
+    emitter.emit(PING, &Ping(2)).unwrap();
+    assert_eq!(
+        *order.lock().unwrap(),
+        [
+            "once-first",
+            "global-first",
+            "ancestor",
+            "global",
+            "local",
+            "global-first",
+            "ancestor",
+            "global",
+            "local",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn mixed_scope_serial_stops_before_later_global_listener() {
+    let runtime = runtime();
+    let root = runtime.root();
+    root.on_serial(DECIDE, |_| async { Ok(Some(Decision("local".into()))) })
+        .unwrap();
+    root.on_serial_with_options(DECIDE, ListenOptions::new().global(), |_| async {
+        Ok(Some(Decision("global".into())))
+    })
+    .unwrap();
+    assert_eq!(
+        root.serial(DECIDE, &Ping(1)).await.unwrap(),
+        Some(Decision("local".into()))
+    );
+}
+
+#[tokio::test]
+async fn mixed_scope_waterfall_passes_transformed_value_to_global_listener() {
+    let runtime = runtime();
+    let root = runtime.root();
+    root.on_waterfall(TRANSFORM, |value, next| async move {
+        next.call(Ping(value.0 + 1)).await
+    })
+    .unwrap();
+    root.on_waterfall_with_options(
+        TRANSFORM,
+        ListenOptions::new().global(),
+        |value, next| async move { next.call(Ping(value.0 * 10)).await },
+    )
+    .unwrap();
+    assert_eq!(root.waterfall(TRANSFORM, Ping(2)).await.unwrap(), Ping(30));
+}
+
+#[tokio::test]
+async fn mixed_scope_parallel_filters_follow_registration_order() {
+    let runtime = runtime();
+    let root = runtime.root();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    for (options, label) in [
+        (ListenOptions::new(), "local"),
+        (ListenOptions::new().global(), "global"),
+    ] {
+        let order = order.clone();
+        root.on_parallel_with_options(
+            FANOUT,
+            options.filter(move |_| {
+                order.lock().unwrap().push(label);
+                Ok(true)
+            }),
+            |_| async { Ok(()) },
+        )
+        .unwrap();
+    }
+    root.parallel(FANOUT, &Ping(1)).await.unwrap();
+    assert_eq!(*order.lock().unwrap(), ["local", "global"]);
+}

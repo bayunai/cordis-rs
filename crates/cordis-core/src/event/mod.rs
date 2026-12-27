@@ -46,11 +46,13 @@ impl<T: Send + Sync + 'static> ListenOptions<T> {
         self
     }
 
+    /// 插入同一事件监听列表的头部，包括全局与本地监听器。多次前插时后注册者在前。
     pub fn prepend(mut self) -> Self {
         self.prepend = true;
         self
     }
 
+    /// 接收当前 Runtime 任意 Context 发出的同名事件。保留注册顺序，仍应用 filter。
     pub fn global(mut self) -> Self {
         self.global = true;
         self

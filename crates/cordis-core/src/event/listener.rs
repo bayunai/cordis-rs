@@ -264,8 +264,8 @@ impl Registry {
         let Some(listeners) = state.listeners.get(event_id) else {
             return Ok(Vec::new());
         };
-        let mut globals = Vec::new();
-        let mut locals = Vec::new();
+        // 注册时已处理 prepend，筛选可见范围时保留同一列表的顺序。
+        let mut matched = Vec::new();
         for listener in listeners {
             if listener.context.is_disposed() {
                 continue;
@@ -280,14 +280,11 @@ impl Registry {
             if !matches_mode {
                 return Err(CoreError::EventModeMismatch { event: event_id });
             }
-            if listener.meta.global {
-                globals.push(listener);
-            } else if emitter.is_descendant_of(&listener.context) {
-                locals.push(listener);
+            if listener.meta.global || emitter.is_descendant_of(&listener.context) {
+                matched.push(listener);
             }
         }
-        globals.extend(locals);
-        Ok(globals)
+        Ok(matched)
     }
 
     pub(crate) fn apply_filter(

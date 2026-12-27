@@ -168,7 +168,7 @@ Provider 开始释放时先标记 retiring，拒绝新绑定并请求已有消�
 
 - `once`：真正调用前原子注销，并发派发最多执行一次
 - `prepend`：同事件列表内优先于普通监听器；多个 prepend 最新注册优先
-- `global`：Runtime 内同 ID 广播（先于祖先链本地监听器）；无 isolate 事件过滤
+- `global`：扩大到 Runtime 内同 ID 广播，不受事件来源的 Context 祖先关系限制。全局与本地监听器共用注册顺序，只有 `prepend` 改变插入位置。Parallel 按列表顺序筛选，不保证异步回调完成顺序
 - `filter`：同步 `Fn(&T) -> Result<bool, CoreError>`；`false` 跳过，`Err` 中止（Parallel 在启动任何回调前完成过滤，只有回调错误参与聚合）
 
 无选项的 `on*` 保持默认行为。配置覆盖见 `intercept`（独立于 Event）。
