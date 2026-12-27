@@ -36,6 +36,16 @@ pub struct FieldLocation {
     pub pointer: String,
     pub position: Option<SourcePosition>,
 }
+impl fmt::Display for FieldLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}#{}", self.source, self.pointer)?;
+        if let Some(position) = self.position {
+            write!(f, "（第 {} 行，第 {} 列）", position.line, position.column)?;
+        }
+        Ok(())
+    }
+}
+
 impl SourceRevision {
     pub fn new(value: impl Into<Vec<u8>>) -> Self {
         Self(value.into().into(), None, None)

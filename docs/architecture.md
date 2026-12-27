@@ -210,3 +210,9 @@ Include 读取和写回时，将同一次 `compose_patches` 产生的索引附�
 用 `field_location_at(path, EntryField::Config, &["servers", "0", "port"])` 定位嵌套值。`FieldLocation.position` 使用从 1 开始的行和 Unicode 字符列。Include 按需解析已加载的 TOML、JSON 或 YAML 字节，不重新读盘。缺失字段、无独立源位置的隐式节点或无法精确映射的 YAML 别名子路径不标注行列。
 
 预检错误使用候选版本。递归预检在当前 future 内传递候选来源，挂载阶段通过父树正在执行的协调记录解析 patch，查询只使用已提交版本。ConfigEditor 在根 Include 上附加不参与序列化的 `PatchSources`，按 deploy、user、home 各原文的实际条数将组合序号转换为文件内序号。来源原文仅供受信任的诊断使用。反序列化失败只报告可识别的字段路径，不回显原始 Serde 错误文本。未通过预检的 reload 不会替换已提交索引。
+
+### 配置错误的来源调用栈
+
+`ConfigIssue.location` 指向最终生效的字段值。`ConfigIssue.frames` 按当前条目、所属 Group、外层 Include 的顺序记录每层声明的完整 Entry 地址和原文件位置。例如 deploy 插入条目、user 覆盖无效字段时，主位置指向 user 文件，首帧指向 deploy 的 insert 元素。Group 归属取自组合索引，不能从 Entry 地址拆出。没有来源的内存根不生成栈帧。
+
+递归预检优先使用当前操作的候选来源，挂载时使用正在协调的版本。栈帧只保存条目标识、文件路径、文档指针和可解析的行列，不包含配置值。跨 Core 生命周期错误边界时，来源栈以格式化文本保留。

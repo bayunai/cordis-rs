@@ -37,7 +37,7 @@ pub use config::{
     apply_patches, compose_patches,
 };
 pub use config_control::{ConfigRevision, EntryConfigSnapshot};
-pub use error::{ConfigIssue, ConfigProjectionError, LoaderError};
+pub use error::{ConfigFrame, ConfigIssue, ConfigProjectionError, LoaderError};
 pub use loader::{
     ConfigTransaction, LOADER, Loader, LoaderControlError, LoaderEvent, LoaderSubtree,
     MovePersistence,

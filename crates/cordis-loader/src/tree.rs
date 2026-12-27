@@ -599,6 +599,7 @@ impl RuntimeTree {
                 &issue.pointer,
                 true,
             );
+            self.append_frames(Some(revision), local, &mut issue.frames);
         }
         error
     }
@@ -628,7 +629,76 @@ impl RuntimeTree {
         let index = revision.index()?;
         let mut pointer = index.field_pointer(local, field)?;
         pointer.push_str(suffix);
-        if index.field(local, field)? == crate::PatchOrigin::Source {
+        self.resolve_pointer(revision, index.field(local, field)?, pointer, validating)
+    }
+
+    fn validation_candidate(&self) -> Option<Candidate> {
+        PREFLIGHT
+            .try_with(|stack| {
+                stack
+                    .iter()
+                    .rev()
+                    .find(|(id, _)| *id == self.config_identity)
+                    .map(|(_, candidate)| candidate.clone())
+            })
+            .ok()
+            .flatten()
+            .or_else(|| {
+                self.reconcile
+                    .lock()
+                    .expect("reconcile slot")
+                    .as_ref()
+                    .map(|active| active.candidate.clone())
+            })
+    }
+
+    fn append_frames(
+        &self,
+        revision: Option<&SourceRevision>,
+        local: &str,
+        frames: &mut Vec<crate::ConfigFrame>,
+    ) {
+        if let Some(revision) = revision
+            && let Some(index) = revision.index()
+        {
+            let mut current = Some(local);
+            while let Some(id) = current {
+                let Some((origin, pointer, parent)) = index.frame(id) else {
+                    break;
+                };
+                if let Some(location) =
+                    self.resolve_pointer(revision, origin, pointer.to_owned(), true)
+                {
+                    frames.push(crate::ConfigFrame {
+                        entry: format!("{}:{id}", self.prefix).into(),
+                        location,
+                    });
+                }
+                current = parent;
+            }
+        }
+        if let Some(parent) = self.parent_tree.upgrade()
+            && let Some((_, owner)) = self.prefix.as_str().rsplit_once(':')
+        {
+            let revision = match parent.validation_candidate() {
+                Some(candidate) => candidate.revision,
+                None if !parent.unsettled.load(std::sync::atomic::Ordering::Acquire) => {
+                    parent.revision.lock().expect("revision").clone()
+                }
+                None => None,
+            };
+            parent.append_frames(revision.as_ref(), owner, frames);
+        }
+    }
+
+    fn resolve_pointer(
+        &self,
+        revision: &SourceRevision,
+        origin: crate::PatchOrigin,
+        pointer: String,
+        validating: bool,
+    ) -> Option<crate::FieldLocation> {
+        if origin == crate::PatchOrigin::Source {
             return Some(crate::FieldLocation {
                 source: self.source_id.clone()?,
                 position: revision.position(&pointer),
@@ -637,24 +707,8 @@ impl RuntimeTree {
         }
         let parent = self.parent_tree.upgrade()?;
         let owner = self.prefix.as_str().rsplit(':').next()?;
-        if validating {
-            let candidate = PREFLIGHT
-                .try_with(|stack| {
-                    stack
-                        .iter()
-                        .rev()
-                        .find(|(id, _)| *id == parent.config_identity)
-                        .map(|(_, revision)| revision.clone())
-                })
-                .ok()
-                .flatten();
-            if let Some(candidate) = candidate {
-                return candidate.locate(&parent, owner, &pointer);
-            }
-            let inflight = parent.reconcile.lock().expect("reconcile slot").clone();
-            if let Some(inflight) = inflight {
-                return inflight.candidate.locate(&parent, owner, &pointer);
-            }
+        if validating && let Some(candidate) = parent.validation_candidate() {
+            return candidate.locate(&parent, owner, &pointer);
         }
         if parent.prefix.as_str().is_empty() {
             if parent.unsettled.load(std::sync::atomic::Ordering::Acquire) {

@@ -956,6 +956,11 @@ path = ""
     };
     assert_eq!(issue.pointer, "/path");
     assert_eq!(issue.message, "Include 路径不能为空");
+    assert_eq!(issue.frames.len(), 2);
+    assert_eq!(issue.frames[0].entry.as_str(), "include:reports:leaf");
+    assert!(issue.frames[0].location.source.ends_with("nested.toml"));
+    assert_eq!(issue.frames[1].entry.as_str(), "include:reports");
+    assert_eq!(issue.frames[1].location.position.unwrap().line, 2);
     let location = issue.location.unwrap();
     assert!(location.source.ends_with("cordis.toml"), "{location:?}");
     assert_eq!(
@@ -1022,8 +1027,72 @@ path = ""
         .unwrap_err()
         .to_string();
     assert!(
+        error.contains("deploy.toml#/patches/0/insert/0（第 3 行，第 1 列）"),
+        "{error}"
+    );
+    assert_eq!(error.matches("声明于").count(), 1);
+    assert!(
         error.contains("user.patches.toml#/patches/0/config/path（第 5 行，第 8 列）"),
         "{error}"
     );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn validation_stack_follows_group_and_include_owners_inside_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = ExtensionsConfig {
+        version: 3,
+        extensions: vec![EntryOptions::group("tools", vec![include_entry("nested.toml")]).unwrap()],
+    };
+    let mut mid = include_entry("inner.toml");
+    mid.id = "mid".into();
+    let nested = ExtensionsConfig {
+        version: 3,
+        extensions: vec![mid],
+    };
+    let inner = dir.path().join("inner.toml");
+    fs::write(&inner, "version = 3\nextensions = []\n").unwrap();
+    let cordis = write_tree(dir.path(), &root, &nested);
+    let (runtime, _fiber, loader) = mount(&cordis).await;
+    loader.await_idle().await.unwrap();
+    fs::write(
+        &inner,
+        r#"version = 3
+[[extensions]]
+id = "leaf"
+name = "cordis:include"
+[extensions.config]
+enable_logs = "secret-value"
+path = "unused.toml"
+"#,
+    )
+    .unwrap();
+    let error = loader
+        .subtree("include:reports:mid")
+        .unwrap()
+        .reload()
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains("secret-value"));
+    let LoaderControlError::Loader(LoaderError::PluginBuild { source, .. }) = error else {
+        panic!("{error}")
+    };
+    let LoaderError::InvalidConfig { issue } = *source else {
+        panic!("{source}")
+    };
+    let expected = [
+        ("include:reports:mid:leaf", "inner.toml", "/extensions/0"),
+        ("include:reports:mid", "nested.toml", "/extensions/0"),
+        ("include:reports", "cordis.toml", "/extensions/0/config/0"),
+        ("include:tools", "cordis.toml", "/extensions/0"),
+    ];
+    assert_eq!(issue.frames.len(), expected.len());
+    for (frame, (entry, file, pointer)) in issue.frames.iter().zip(expected) {
+        assert_eq!(frame.entry.as_str(), entry);
+        assert!(frame.location.source.ends_with(file));
+        assert_eq!(frame.location.pointer, pointer);
+        assert!(frame.location.position.is_some());
+    }
     runtime.shutdown().await.unwrap();
 }

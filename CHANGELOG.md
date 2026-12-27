@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Loader 的 `ConfigIssue.frames` 从出错条目向外列出 Group 和 Include 声明位置，区分字段覆盖文件与条目声明文件。直接构造 `ConfigIssue` 时需提供 `frames`。
+
 - Loader 配置错误支持定位到 TOML、JSON、YAML 的值起点和外部 patch 文档。新增 `LoaderError::invalid_config_at` 和 `Loader::field_location_at`。破坏性变更包括 `InvalidConfig.message` 改为 `issue`，`PluginBuild.message` 改为 `source`，`FieldLocation` 增加 `position`，`EntryOptions` 增加不序列化的 `patch_sources`。直接构造普通条目可使用 `EntryOptions::new` 或将该字段初始化为 `Default::default()`。
 
 - Loader 新增 `field_location` 和受信任配置快照的 `location` 字段，支持追踪 Include 文件与补丁中的声明位置。Factory 反序列化错误报告字段路径，移除可能含配置值的原始错误文本。

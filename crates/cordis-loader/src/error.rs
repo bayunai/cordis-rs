@@ -29,24 +29,33 @@ pub(crate) fn format_panic_message(boundary: &str, payload: Box<dyn Any + Send>)
     }
 }
 
+/// 一层条目的声明位置，独立于其字段的最终覆盖来源。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigFrame {
+    pub entry: crate::EntryId,
+    pub location: crate::FieldLocation,
+}
+
 /// 相对插件 config 的字段错误。message 只写校验规则，不含输入值。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigIssue {
     pub pointer: String,
     pub message: String,
     pub location: Option<crate::FieldLocation>,
+    /// 从当前条目向外依次列出有来源的 Group 和 Include。
+    pub frames: Vec<ConfigFrame>,
 }
 
 impl std::fmt::Display for ConfigIssue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(location) = &self.location {
-            write!(f, "{}#{}", location.source, location.pointer)?;
-            if let Some(position) = location.position {
-                write!(f, "（第 {} 行，第 {} 列）", position.line, position.column)?;
-            }
-            write!(f, " ")?;
+            write!(f, "{location} ")?;
         }
-        write!(f, "config{} {}", self.pointer, self.message)
+        write!(f, "config{} {}", self.pointer, self.message)?;
+        for frame in &self.frames {
+            write!(f, "\n    由 {} 声明于 {}", frame.entry, frame.location)?;
+        }
+        Ok(())
     }
 }
 
@@ -168,6 +177,7 @@ impl LoaderError {
                 pointer: field_pointer(path),
                 message: message.into(),
                 location: None,
+                frames: Vec::new(),
             }),
         }
     }

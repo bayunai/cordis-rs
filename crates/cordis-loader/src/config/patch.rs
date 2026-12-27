@@ -56,6 +56,7 @@ pub enum EntryField {
 #[derive(Clone, Debug)]
 struct EntryOrigin {
     declaration: PatchOrigin,
+    parent: Option<String>,
     pointer: String,
     overrides: BTreeMap<EntryField, PatchOrigin>,
 }
@@ -69,6 +70,11 @@ pub struct PatchIndex {
 impl PatchIndex {
     pub fn declaration(&self, id: &str) -> Option<PatchOrigin> {
         self.entries.get(id).map(|entry| entry.declaration)
+    }
+
+    pub(crate) fn frame(&self, id: &str) -> Option<(PatchOrigin, &str, Option<&str>)> {
+        let entry = self.entries.get(id)?;
+        Some((entry.declaration, &entry.pointer, entry.parent.as_deref()))
     }
 
     /// 未单独覆盖的字段归属条目声明；条目不存在时返回 None。
@@ -105,6 +111,7 @@ impl PatchIndex {
         entries: &[EntryOptions],
         origin: Option<PatchOrigin>,
         prefix: &str,
+        parent: Option<&str>,
     ) -> Result<(), LoaderError> {
         for (i, entry) in entries.iter().enumerate() {
             let pointer = format!("{prefix}/{i}");
@@ -113,6 +120,7 @@ impl PatchIndex {
                     entry.id.clone(),
                     EntryOrigin {
                         declaration,
+                        parent: parent.map(str::to_owned),
                         pointer: pointer.clone(),
                         overrides: BTreeMap::new(),
                     },
@@ -121,7 +129,12 @@ impl PatchIndex {
                 self.entries.remove(&entry.id);
             }
             if entry.group {
-                self.index_subtree(&entry.children()?, origin, &format!("{pointer}/config"))?;
+                self.index_subtree(
+                    &entry.children()?,
+                    origin,
+                    &format!("{pointer}/config"),
+                    Some(&entry.id),
+                )?;
             }
         }
         Ok(())
@@ -194,7 +207,12 @@ pub fn compose_patches(
         entries: BTreeMap::new(),
     };
     index
-        .index_subtree(&config.extensions, Some(PatchOrigin::Source), "/extensions")
+        .index_subtree(
+            &config.extensions,
+            Some(PatchOrigin::Source),
+            "/extensions",
+            None,
+        )
         .map_err(super::validate::structure_error)?;
     let mut next = config.clone();
     for (position, patch) in patches.iter().enumerate() {
@@ -228,6 +246,7 @@ pub fn compose_patches(
                     insert,
                     Some(PatchOrigin::Insert(position)),
                     &format!("/patches/{position}/insert"),
+                    patch.id.as_deref(),
                 )
                 .map_err(super::validate::structure_error)?;
         } else {
@@ -246,7 +265,7 @@ pub fn compose_patches(
                     });
                 }
                 if patch.config.is_some() && entry.group {
-                    index.index_subtree(&entry.children()?, None, "")?;
+                    index.index_subtree(&entry.children()?, None, "", None)?;
                 }
                 EntryUpdate {
                     config: patch.config.clone(),
@@ -263,6 +282,7 @@ pub fn compose_patches(
                         &entry.children()?,
                         Some(PatchOrigin::Override(position)),
                         &format!("/patches/{position}/config"),
+                        Some(path),
                     )?;
                 }
                 index.record_fields(path, patch, position);
