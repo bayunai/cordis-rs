@@ -263,6 +263,17 @@ fn group_replacement_resets_descendant_origins_even_for_reused_ids() {
     ])
     .unwrap();
     let index = result.index;
+    assert_eq!(index.field_pointer("inner", EntryField::Config), None);
+    assert_eq!(
+        index.field_pointer("reused", EntryField::Config).as_deref(),
+        Some("/patches/2/config/0/config")
+    );
+    assert_eq!(
+        index
+            .field_pointer("extra", EntryField::Disabled)
+            .as_deref(),
+        Some("/patches/3/insert/0/disabled")
+    );
     assert_eq!(index.declaration("inner"), None);
     assert_eq!(index.declaration("old"), None);
     assert_eq!(index.declaration("root"), Some(PatchOrigin::Insert(0)));

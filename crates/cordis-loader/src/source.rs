@@ -4,11 +4,37 @@ use cordis_core::Context;
 use std::fmt;
 
 /// 来源自己的版本载荷。仅在受信任的 Loader 与来源之间往返，不能发送给客户端。
-#[derive(Clone, PartialEq, Eq)]
-pub struct SourceRevision(Vec<u8>);
+#[derive(Clone)]
+pub struct SourceRevision(
+    std::sync::Arc<[u8]>,
+    Option<std::sync::Arc<crate::PatchIndex>>,
+);
+
+// 位置是解析元数据，版本比较只看来源载荷。
+impl PartialEq for SourceRevision {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for SourceRevision {}
+
+/// 已加载声明的来源文件与文件内 JSON Pointer，不包含配置值。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldLocation {
+    pub source: String,
+    pub pointer: String,
+}
 impl SourceRevision {
     pub fn new(value: impl Into<Vec<u8>>) -> Self {
-        Self(value.into())
+        Self(value.into().into(), None)
+    }
+    /// 索引必须来自解析本版本时的同一次补丁组合。
+    pub fn with_index(mut self, index: crate::PatchIndex) -> Self {
+        self.1 = Some(index.into());
+        self
+    }
+    pub(crate) fn index(&self) -> Option<&crate::PatchIndex> {
+        self.1.as_deref()
     }
     pub fn as_bytes(&self) -> &[u8] {
         &self.0

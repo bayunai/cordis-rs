@@ -1,10 +1,10 @@
 use crate::{IncludeConfig, codec::Format};
 use cordis_core::{ConfigKey, Context, CoreError, Logger};
-use cordis_loader::apply_patches;
 use cordis_loader::{
     CONFIG_VERSION, EntryTreeSource, ExtensionsConfig, SourceDocument, SourceError,
     SourceErrorKind, SourceRevision,
 };
+use cordis_loader::{apply_patches, compose_patches};
 use std::{
     fs,
     io::Write,
@@ -268,10 +268,10 @@ impl EntryTreeSource for FileSource {
         let expected = expected.clone();
         let revision = file_task(move || {
             work.check_writable()?;
-            let bytes = work.bytes_for_write(&config)?;
+            let revision = work.bytes_for_write(&config)?;
             work.check_revision(&expected)?;
-            atomic_write(&work.filename, &bytes, true)?;
-            Ok(SourceRevision::new(bytes))
+            atomic_write(&work.filename, revision.as_bytes(), true)?;
+            Ok(revision)
         })
         .await?;
         self.log("已写回配置树");
@@ -320,10 +320,10 @@ impl FileWork {
             }
             Err(error) => return Err(io_error(&self.filename, &error)),
         };
-        let config = apply_patches(&self.format.parse(&bytes)?, &self.config.patches)?;
+        let composed = compose_patches(&self.format.parse(&bytes)?, &self.config.patches)?;
         Ok(SourceDocument {
-            config,
-            revision: SourceRevision::new(bytes),
+            config: composed.config,
+            revision: SourceRevision::new(bytes).with_index(composed.index),
         })
     }
     fn check_revision(&self, expected: &SourceRevision) -> Result<(), SourceError> {
@@ -336,22 +336,22 @@ impl FileWork {
         }
         Ok(())
     }
-    fn bytes_for_write(&self, config: &ExtensionsConfig) -> Result<Vec<u8>, SourceError> {
+    fn bytes_for_write(&self, config: &ExtensionsConfig) -> Result<SourceRevision, SourceError> {
         let bytes = self.format.serialize(config)?;
-        let reconstructed = apply_patches(&self.format.parse(&bytes)?, &self.config.patches)
+        let reconstructed = compose_patches(&self.format.parse(&bytes)?, &self.config.patches)
             .map_err(|_| {
                 SourceError::new(
                     SourceErrorKind::Conflict,
                     "写回后再次应用 patches 将产生无效条目；请修改 Include 的覆盖声明",
                 )
             })?;
-        if reconstructed != *config {
+        if reconstructed.config != *config {
             return Err(SourceError::new(
                 SourceErrorKind::Conflict,
                 "写回结果被 patches 覆盖，无法保留目标配置",
             ));
         }
-        Ok(bytes)
+        Ok(SourceRevision::new(bytes).with_index(reconstructed.index))
     }
 }
 

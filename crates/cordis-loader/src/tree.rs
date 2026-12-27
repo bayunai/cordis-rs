@@ -182,7 +182,8 @@ impl RuntimeTree {
         self: &Arc<Self>,
         config: ExtensionsConfig,
     ) -> Result<LoaderSnapshot, LoaderError> {
-        match self.apply(config.clone(), None).await {
+        let revision = self.revision.lock().expect("revision").clone();
+        match self.apply(config.clone(), revision).await {
             Ok(snapshot) => Ok(snapshot),
             Err(error) if error.is_entry_lifecycle_failure() => {
                 *self.desired.lock().expect("desired") = config;
@@ -261,7 +262,8 @@ impl RuntimeTree {
                 prepared,
                 refresh_unchanged_bindings,
             )
-            .await?;
+            .await
+            .map_err(|error| self.locate_build_error(error, revision.as_ref()))?;
             Ok(PreparedTreePlan {
                 desired,
                 plan,
@@ -525,6 +527,57 @@ impl RuntimeTree {
         let (desired, roots) = index_desired_tree(&self.catalog, &document.config, prefix)?;
         let entries = self.entries.lock().expect("entries");
         Ok(plan_reconcile(&entries, &desired, &roots, true, None)?.is_empty())
+    }
+
+    // 预检只使用候选版本。父树可能还在提交，patch 用所属 Include 的完整地址定位。
+    fn locate_build_error(
+        &self,
+        mut error: LoaderError,
+        revision: Option<&SourceRevision>,
+    ) -> LoaderError {
+        if let LoaderError::PluginBuild {
+            instance, message, ..
+        } = &mut error
+            && let Some(index) = revision.and_then(SourceRevision::index)
+            && let Some((prefix, local)) = instance.rsplit_once(':')
+            && prefix == self.prefix.as_str()
+            && let Some(pointer) = index.field_pointer(local, crate::EntryField::Config)
+        {
+            let owner = if index.field(local, crate::EntryField::Config)
+                != Some(crate::PatchOrigin::Source)
+            {
+                format!("Entry {prefix} config")
+            } else {
+                self.source_id.clone().expect("source tree")
+            };
+            *message = format!("{owner}#{pointer} {message}");
+        }
+        error
+    }
+
+    pub(crate) fn field_location(
+        &self,
+        local: &str,
+        field: crate::EntryField,
+    ) -> Option<crate::FieldLocation> {
+        if self.unsettled.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let revision = self.revision.lock().expect("revision").clone()?;
+        let index = revision.index()?;
+        let pointer = index.field_pointer(local, field)?;
+        if index.field(local, field)? != crate::PatchOrigin::Source {
+            let parent = self.parent_tree.upgrade()?;
+            let (_, owner) = self.prefix.as_str().rsplit_once(':')?;
+            let mut location = parent.field_location(owner, crate::EntryField::Config)?;
+            location.pointer.push_str(&pointer);
+            Some(location)
+        } else {
+            Some(crate::FieldLocation {
+                source: self.source_id.clone()?,
+                pointer,
+            })
+        }
     }
 
     pub(crate) fn needs_reconcile(&self) -> bool {

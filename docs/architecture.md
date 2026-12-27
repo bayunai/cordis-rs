@@ -200,3 +200,11 @@ Runtime 按显式 Definition ID 归组 Fiber；`Runtime::unmount(definition.id()
 ### 服务资源的 Scope 归属
 
 Provider 的保护范围包含实际注册 Scope 的非消费资源子树；直接及传递消费者分支先完成清理，再释放提供者资源。把服务注册到 Root 等过宽 Scope，可能使其他服务的资源后代与消费者互相等待。Core 在绑定候选依赖时检查完整等待图并返回 `DependencyCycle`，不会等到 shutdown 才发现挂死。只有服务自身资源应归入其 Provider Scope；无全局资源归属要求的宿主服务应放在独立 Effect，而不是将整个 Runtime 子树归为它的资源。
+
+### Loader 字段来源
+
+Include 读取和写回时，将同一次 `compose_patches` 产生的索引附在 `SourceRevision` 上。版本相等性只比较来源载荷。索引记录原始数组位置，不保留字段值。Group 出现在文档指针里，不进入 Entry 地址。整项覆盖的子字段共享其来源。
+
+受信任的宿主可以调用 `loader.field_location("main:database", EntryField::Config).await?`，也可读取 `snapshot_entry_config` 的 `location`。例如同一个插件的配置可位于父文件的 `/extensions/0/config/patches/2/config`，而禁用标志归子文件的 `/extensions/1/disabled`。文件内路径使用 JSON Pointer，数组从零开始。省略的字段指向逻辑归属位置，不保证文档中存在该键。内存声明、未结算的树或无索引来源返回 None。文件路径仅供受信任的诊断使用。
+
+预检错误使用候选版本。文件声明显示来源和配置指针，patch 显示所属 Include 地址和相对指针，避免在父树提交前引用旧位置。反序列化失败只报告可识别的字段路径，不回显原始 Serde 错误文本。未通过预检的 reload 不会替换已提交索引。

@@ -69,6 +69,8 @@ pub struct EntryConfigSnapshot {
     /// 当前 Active 实例实际解析的值（包括 Serde 默认值），可含明文秘密。
     /// 禁用、Pending、Failed 或尚未安装实例时为 None；读取不会重新解析配置。
     pub resolved: Option<serde_json::Value>,
+    /// config 所属声明的位置。未结算、内存声明或无索引来源没有文件位置。
+    pub location: Option<crate::FieldLocation>,
     pub revision: ConfigRevision,
 }
 
@@ -197,6 +199,7 @@ fn view(
         resolved_schema: descriptor.resolved_schema,
         config: entry.config.clone(),
         resolved,
+        location: tree.field_location(local, crate::EntryField::Config),
         revision: tree.config_revision(),
     })
 }

@@ -46,7 +46,9 @@ pub use meta::{ENTRY_LOCATION, EntryLocation};
 pub use plugin::LoaderPlugin;
 pub use prepared::PreparedExtension;
 pub use snapshot::{EntryId, EntrySnapshot, LoaderSnapshot};
-pub use source::{EntryTreeSource, SourceDocument, SourceError, SourceErrorKind, SourceRevision};
+pub use source::{
+    EntryTreeSource, FieldLocation, SourceDocument, SourceError, SourceErrorKind, SourceRevision,
+};
 pub use volatile::{ConfigClosed, ConfigRef, ConfigSnapshot, ConfigSubscription};
 
 pub use schemars;

@@ -803,3 +803,99 @@ async fn mount_file(
         .unwrap();
     fiber
 }
+
+#[tokio::test]
+async fn fields_follow_the_declaring_file_through_groups_and_patches() {
+    use cordis_loader::{EntryField, EntryPatch};
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = cordis_plugin_include::IncludeConfig::new("nested.toml");
+    cfg.patches.push(EntryPatch {
+        id: Some("child".into()),
+        config: Some(toml::toml! { flag = true }.into()),
+        ..Default::default()
+    });
+    let reports = include_entry("nested.toml").with_config(toml::Value::try_from(cfg).unwrap());
+    let root = ExtensionsConfig {
+        version: 3,
+        extensions: vec![EntryOptions::group("outer", vec![reports]).unwrap()],
+    };
+    let nested = ExtensionsConfig {
+        version: 3,
+        extensions: vec![
+            EntryOptions::group("inner", vec![EntryOptions::new("child", "demo.noop")]).unwrap(),
+        ],
+    };
+    let cordis = write_tree(dir.path(), &root, &nested);
+    let (runtime, _fiber, loader) = mount(&cordis).await;
+    loader.await_idle().await.unwrap();
+    let path = "include:reports:child";
+    let loc = loader
+        .snapshot_entry_config(path)
+        .await
+        .unwrap()
+        .location
+        .unwrap();
+    assert!(loc.source.ends_with("cordis.toml"));
+    assert_eq!(
+        loc.pointer,
+        "/extensions/0/config/0/config/patches/0/config"
+    );
+    let loc = loader
+        .field_location(path, EntryField::Disabled)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(loc.source.ends_with("nested.toml"));
+    assert_eq!(loc.pointer, "/extensions/0/config/0/disabled");
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn write_refreshes_positions_and_invalid_reload_keeps_committed_location() {
+    use cordis_loader::EntryField;
+    let dir = tempfile::tempdir().unwrap();
+    let root = ExtensionsConfig {
+        version: 3,
+        extensions: vec![EntryOptions::new("child", "demo.noop")],
+    };
+    let cordis = write_tree(dir.path(), &root, &root);
+    let (runtime, _fiber, loader) = mount(&cordis).await;
+    loader.await_idle().await.unwrap();
+    let tree = loader.subtree("include").unwrap();
+    tree.create(EntryOptions::new("first", "demo.noop"), None, Some(0))
+        .await
+        .unwrap();
+    let loc = loader
+        .field_location("include:child", EntryField::Config)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loc.pointer, "/extensions/1/config");
+    fs::write(
+        &cordis,
+        r#"version = 3
+[[extensions]]
+id = "reports"
+name = "cordis:include"
+[extensions.config]
+path = "nested.toml"
+enable_logs = "secret-value"
+"#,
+    )
+    .unwrap();
+    let error = tree.reload().await.unwrap_err().to_string();
+    assert!(
+        error.contains("cordis.toml#/extensions/0/config"),
+        "{error}"
+    );
+    assert!(error.contains("/enable_logs"), "{error}");
+    assert!(!error.contains("secret-value"));
+    assert_eq!(
+        loader
+            .field_location("include:child", EntryField::Config)
+            .await
+            .unwrap(),
+        Some(loc)
+    );
+    runtime.shutdown().await.unwrap();
+}

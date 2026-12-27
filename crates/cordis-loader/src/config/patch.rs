@@ -56,6 +56,7 @@ pub enum EntryField {
 #[derive(Clone, Debug)]
 struct EntryOrigin {
     declaration: PatchOrigin,
+    pointer: String,
     overrides: BTreeMap<EntryField, PatchOrigin>,
 }
 
@@ -82,18 +83,37 @@ impl PatchIndex {
         )
     }
 
+    /// 原文件或 Include 配置内的 JSON Pointer。字段以整项替换，子路径继承同一来源。
+    pub fn field_pointer(&self, id: &str, field: EntryField) -> Option<String> {
+        let entry = self.entries.get(id)?;
+        let name = match field {
+            EntryField::Config => "config",
+            EntryField::Disabled => "disabled",
+            EntryField::Group => "group",
+            EntryField::Inject => "inject",
+            EntryField::Isolate => "isolate",
+        };
+        match entry.overrides.get(&field) {
+            Some(PatchOrigin::Override(i)) => Some(format!("/patches/{i}/{name}")),
+            _ => Some(format!("{}/{name}", entry.pointer)),
+        }
+    }
+
     /// Group 整表替换时先注销原子树，再登记新子树，包括复用 ID 的条目。
     fn index_subtree(
         &mut self,
         entries: &[EntryOptions],
         origin: Option<PatchOrigin>,
+        prefix: &str,
     ) -> Result<(), LoaderError> {
-        for entry in entries {
+        for (i, entry) in entries.iter().enumerate() {
+            let pointer = format!("{prefix}/{i}");
             if let Some(declaration) = origin {
                 self.entries.insert(
                     entry.id.clone(),
                     EntryOrigin {
                         declaration,
+                        pointer: pointer.clone(),
                         overrides: BTreeMap::new(),
                     },
                 );
@@ -101,7 +121,7 @@ impl PatchIndex {
                 self.entries.remove(&entry.id);
             }
             if entry.group {
-                self.index_subtree(&entry.children()?, origin)?;
+                self.index_subtree(&entry.children()?, origin, &format!("{pointer}/config"))?;
             }
         }
         Ok(())
@@ -174,7 +194,7 @@ pub fn compose_patches(
         entries: BTreeMap::new(),
     };
     index
-        .index_subtree(&config.extensions, Some(PatchOrigin::Source))
+        .index_subtree(&config.extensions, Some(PatchOrigin::Source), "/extensions")
         .map_err(super::validate::structure_error)?;
     let mut next = config.clone();
     for (position, patch) in patches.iter().enumerate() {
@@ -204,7 +224,11 @@ pub fn compose_patches(
                 return Err(invalid("插入 patch 的目标 Group 不存在或无效"));
             }
             index
-                .index_subtree(insert, Some(PatchOrigin::Insert(position)))
+                .index_subtree(
+                    insert,
+                    Some(PatchOrigin::Insert(position)),
+                    &format!("/patches/{position}/insert"),
+                )
                 .map_err(super::validate::structure_error)?;
         } else {
             let path = patch
@@ -222,7 +246,7 @@ pub fn compose_patches(
                     });
                 }
                 if patch.config.is_some() && entry.group {
-                    index.index_subtree(&entry.children()?, None)?;
+                    index.index_subtree(&entry.children()?, None, "")?;
                 }
                 EntryUpdate {
                     config: patch.config.clone(),
@@ -235,8 +259,11 @@ pub fn compose_patches(
                     entry.group = group;
                 }
                 if patch.config.is_some() && entry.group {
-                    index
-                        .index_subtree(&entry.children()?, Some(PatchOrigin::Override(position)))?;
+                    index.index_subtree(
+                        &entry.children()?,
+                        Some(PatchOrigin::Override(position)),
+                        &format!("/patches/{position}/config"),
+                    )?;
                 }
                 index.record_fields(path, patch, position);
                 Ok(())

@@ -165,6 +165,22 @@ impl Loader {
         .map_err(|_| LoaderControlError::ConfigOperationAborted)?
     }
 
+    /// 受信任的字段归属查询。返回声明位置，未显式写出的字段指向其声明下的逻辑路径。
+    pub async fn field_location(
+        &self,
+        path: impl AsRef<str>,
+        field: crate::EntryField,
+    ) -> Result<Option<crate::FieldLocation>, LoaderControlError> {
+        let inner = self.inner()?;
+        let _control = inner.config_operations.lock().await;
+        let (tree, local) = resolve_entry_path(&inner, path.as_ref());
+        let _operation = tree.operations.lock().await;
+        tree.await_idle().await?;
+        tree.ensure_open()?;
+        crate::config::edit::find_entry(&tree.desired.lock().expect("desired").extensions, &local)?;
+        Ok(tree.field_location(&local, field))
+    }
+
     /// 受信任读取完整路径上的原始配置与 Catalog Schema；可含明文秘密。
     ///
     /// 不要求 Fiber Active。不得把返回值原样发给浏览器；表单投影由 settings 插件完成。
