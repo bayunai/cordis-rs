@@ -99,6 +99,8 @@ pub(crate) struct FiberInner {
     pub(crate) ownership: Mutex<EffectOwnership>,
     /// 本轮 Fiber 释放的最终结果；供延迟 `dispose_wait` 读取同一错误。
     pub(crate) dispose_result: Mutex<Option<Result<(), crate::CoreError>>>,
+    // 串行化状态写入和事件发送。发布诊断时必须先释放 state 锁，避免与 Registry 反序。
+    pub(crate) transition: Mutex<()>,
     pub(crate) state: Mutex<FiberState>,
     pub(crate) last_error: Mutex<Option<String>>,
     pub(crate) resolved_providers: Mutex<Vec<crate::registry::provider::ProviderRevision>>,
@@ -242,6 +244,7 @@ mod claim_tests {
             dependencies: Mutex::new(Vec::new()),
             ownership: Mutex::new(EffectOwnership::Empty),
             dispose_result: Mutex::new(None),
+            transition: Mutex::new(()),
             state: Mutex::new(FiberState::Pending),
             last_error: Mutex::new(None),
             resolved_providers: Mutex::new(Vec::new()),

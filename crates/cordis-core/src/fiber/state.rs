@@ -55,6 +55,7 @@ impl FiberInner {
 
     /// 活跃生命周期转换；已释放时将状态收敛到 Disposed，拒绝后续非终态转换。
     pub(crate) fn transition_if_alive(&self, next: FiberState) -> bool {
+        let _transition = self.transition.lock().expect("fiber transition");
         let (alive, changed) = {
             let Ok(mut state) = self.state.lock() else {
                 return false;
@@ -84,6 +85,7 @@ impl FiberInner {
     }
 
     pub(super) fn transition_disposed(&self) {
+        let _transition = self.transition.lock().expect("fiber transition");
         let changed = {
             let Ok(mut state) = self.state.lock() else {
                 return;
@@ -102,6 +104,7 @@ impl FiberInner {
     }
 
     pub(super) fn transition_disposing(&self) {
+        let _transition = self.transition.lock().expect("fiber transition");
         let changed = {
             let Ok(mut state) = self.state.lock() else {
                 return;

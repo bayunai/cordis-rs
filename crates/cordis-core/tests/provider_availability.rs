@@ -248,3 +248,81 @@ async fn checked_provider_drives_plugin_pending_unload_and_reactivation() {
     assert_eq!(fiber.snapshot().unavailable_dependencies.len(), 1);
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn coalesced_changes_rebuild_only_affected_consumers_and_preserve_isolation() {
+    let runtime = runtime();
+    let root = runtime.root();
+    let a = ServiceKey::<usize>::new("batch.a");
+    let b = ServiceKey::<usize>::new("batch.b");
+    let (isolated, _) = root.isolate(a).unwrap();
+    isolated.provide(a, 3).unwrap();
+    let ready = Arc::new(AtomicBool::new(true));
+    let flag = ready.clone();
+    let first = root
+        .provide_checked(a, 1, move || availability(&flag))
+        .unwrap();
+    let flag = ready.clone();
+    let second = root
+        .provide_checked(b, 2, move || availability(&flag))
+        .unwrap();
+    let runs = Arc::new([const { AtomicUsize::new(0) }; 4]);
+    for (i, (ctx, deps)) in [
+        (&root, vec![a.id()]),
+        (&root, vec![b.id()]),
+        (&root, vec![b.id(), a.id()]),
+        (&isolated, vec![a.id()]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let calls = runs.clone();
+        ctx.inject(deps, move |_, _| {
+            calls[i].fetch_add(1, Ordering::SeqCst);
+            async { Ok(()) }
+        })
+        .unwrap();
+    }
+    runtime.settle().await;
+    // 当前线程不让出执行权，同批多次刷新必须保留两个服务的 revision。
+    for up in [false, true] {
+        ready.store(up, Ordering::SeqCst);
+        first.refresh().unwrap();
+        second.refresh().unwrap();
+    }
+    runtime.settle().await;
+    assert_eq!(
+        runs.each_ref().map(|n| n.load(Ordering::SeqCst)),
+        [2, 2, 2, 1]
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_registration_and_settle_do_not_lose_service_changes() {
+    let runtime = runtime();
+    let root = runtime.root();
+    let keys = ["batch.1", "batch.2", "batch.3", "batch.4"].map(ServiceKey::<usize>::new);
+    let mut consumers = Vec::new();
+    for key in keys {
+        consumers.push(root.inject([key.id()], |_, _| async { Ok(()) }).unwrap());
+    }
+    runtime.settle().await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(keys.len() + 1));
+    let mut workers = Vec::new();
+    for key in keys {
+        let root = root.clone();
+        let gate = barrier.clone();
+        workers.push(tokio::spawn(async move {
+            gate.wait().await;
+            root.provide(key, 1).unwrap();
+        }));
+    }
+    barrier.wait().await;
+    for worker in workers {
+        worker.await.unwrap();
+    }
+    tokio::join!(runtime.settle(), runtime.settle());
+    assert!(consumers.iter().all(|f| f.state() == FiberState::Active));
+    runtime.shutdown().await.unwrap();
+}

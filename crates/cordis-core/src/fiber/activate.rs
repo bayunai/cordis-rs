@@ -52,6 +52,7 @@ impl FiberInner {
         if self.disposed.load(Ordering::Acquire) {
             return ActivateClaim::Skipped;
         }
+        let _transition = self.transition.lock().expect("fiber transition");
         let changed = {
             let Ok(mut state) = self.state.lock() else {
                 return ActivateClaim::Skipped;
@@ -435,6 +436,7 @@ mod initial_mount_revoke_tests {
             dependencies: Mutex::new(Vec::new()),
             ownership: Mutex::new(EffectOwnership::Empty),
             dispose_result: Mutex::new(None),
+            transition: Mutex::new(()),
             state: Mutex::new(FiberState::Pending),
             last_error: Mutex::new(None),
             resolved_providers: Mutex::new(Vec::new()),

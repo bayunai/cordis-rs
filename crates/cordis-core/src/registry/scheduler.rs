@@ -3,7 +3,7 @@
 //! 在 Tokio Runtime 内驱动脏标记后的 inject / Fiber 重算；不拥有业务状态。
 
 use crate::{
-    CoreError,
+    CoreError, ServiceId,
     callback_context::in_user_lifecycle_callback,
     fiber::{FiberInner, FiberState},
     registry::Registry,
@@ -15,6 +15,19 @@ use tokio::task::JoinHandle;
 tokio::task_local! {
     /// 当前任务正处于锁外执行的 inject / Plugin::apply 用户 Future 中。
     static IN_RECOMPUTE_USER: ();
+}
+
+/// 生命周期变化必须覆盖同批的局部请求。空集合表示没有待处理的变化。
+#[derive(Default)]
+pub(super) struct Changes {
+    all: bool,
+    services: std::collections::HashSet<ServiceId>,
+}
+
+impl Changes {
+    fn matches(&self, deps: &[ServiceId]) -> bool {
+        self.all || deps.iter().any(|key| self.services.contains(key))
+    }
 }
 
 struct RecomputeBatch {
@@ -130,14 +143,34 @@ impl Registry {
                 self.clone().recompute().await;
                 continue;
             }
-            self.mark_dirty();
+            // 等待者只唤醒已有工作，不能把局部变更扩大为全量重算。
+            if self.dirty.load(Ordering::Acquire) {
+                self.wake.notify_one();
+            }
             notified.await;
         }
     }
 
     pub(crate) fn mark_dirty(self: &Arc<Self>) {
+        self.request_recompute(None);
+    }
+
+    pub(super) fn mark_service_dirty(&self, key: ServiceId) {
+        self.request_recompute(Some(key));
+    }
+
+    fn request_recompute(&self, service: Option<ServiceId>) {
+        let mut changes = self.changes.lock().expect("scheduler changes");
+        if let Some(key) = service {
+            if !changes.all {
+                changes.services.insert(key);
+            }
+        } else {
+            changes.all = true;
+        }
         self.dirty.store(true, Ordering::Release);
         self.recompute_epoch.fetch_add(1, Ordering::AcqRel);
+        drop(changes);
         if self.scheduler_stopped.load(Ordering::Acquire) {
             return;
         }
@@ -154,12 +187,20 @@ impl Registry {
             }
         }
 
+        let mut batch_changes = Changes::default();
         loop {
             let batch = {
                 let _guard = self.recompute_lock.lock().await;
-                let epoch = self.recompute_epoch.load(Ordering::Acquire);
-                let _ = self.dirty.swap(false, Ordering::AcqRel);
-                let (unload, activate) = self.classify_fibers();
+                // 交换整批后立刻释放锁，分类期间的新请求进入下一批。
+                batch_changes.services.clear();
+                batch_changes.all = false;
+                let epoch = {
+                    let mut changes = self.changes.lock().expect("scheduler changes");
+                    std::mem::swap(&mut *changes, &mut batch_changes);
+                    self.dirty.store(false, Ordering::Release);
+                    self.recompute_epoch.load(Ordering::Acquire)
+                };
+                let (unload, activate) = self.classify_fibers(&batch_changes);
                 RecomputeBatch {
                     epoch,
                     unload,
@@ -207,7 +248,7 @@ impl Registry {
                 });
             }
             tokio::task::yield_now().await;
-            // unload 后 Pending 可能已就绪且未 mark_dirty；下一轮再取批即可。
+            // 生命周期完成和任务退出都会请求全量复核。
         }
     }
 
@@ -224,7 +265,10 @@ impl Registry {
     }
 
     /// 仅识别需 unload / 可 activate 的 Fiber；禁止在此 await。
-    fn classify_fibers(&self) -> (Vec<Arc<FiberInner>>, Vec<Arc<FiberInner>>) {
+    fn classify_fibers(&self, changes: &Changes) -> (Vec<Arc<FiberInner>>, Vec<Arc<FiberInner>>) {
+        if !changes.all && changes.services.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
         let fibers = {
             let Ok(state) = self.state.lock() else {
                 return (Vec::new(), Vec::new());
@@ -263,7 +307,13 @@ impl Registry {
             if !matches!(state, FiberState::Active | FiberState::Pending) {
                 continue;
             }
-            deps.clone_from(&fiber.dependencies.lock().expect("deps"));
+            {
+                let declared = fiber.dependencies.lock().expect("deps");
+                if !changes.matches(&declared) {
+                    continue;
+                }
+                deps.clone_from(&declared);
+            }
             if state == FiberState::Active {
                 resolved.clone_from(&fiber.resolved_providers.lock().expect("providers"));
             }
@@ -309,5 +359,33 @@ impl Drop for RecomputeJobGuard {
         self.0.mark_dirty();
         self.0.pending_jobs.fetch_sub(1, Ordering::AcqRel);
         self.0.quiescent.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ServiceKey;
+
+    #[test]
+    fn changes_merge_services_and_full_requests_dominate() {
+        let registry = Registry::new();
+        let a = ServiceKey::<usize>::new("a").id();
+        let b = ServiceKey::<usize>::new("b").id();
+        let c = ServiceKey::<usize>::new("c").id();
+        registry.mark_service_dirty(a);
+        registry.mark_service_dirty(b);
+        registry.mark_service_dirty(a);
+        {
+            let batch = registry.changes.lock().unwrap();
+            assert_eq!(batch.services.len(), 2);
+            assert!(batch.matches(&[c, a]));
+            assert!(batch.matches(&[b]));
+            assert!(!batch.matches(&[c]));
+            assert!(!batch.matches(&[]));
+        }
+        registry.mark_dirty();
+        registry.mark_service_dirty(c);
+        assert!(registry.changes.lock().unwrap().matches(&[]));
     }
 }

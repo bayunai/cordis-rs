@@ -296,6 +296,7 @@ impl Context {
             dependencies: Mutex::new(dependencies),
             ownership: Mutex::new(crate::fiber::EffectOwnership::Empty),
             dispose_result: Mutex::new(None),
+            transition: Mutex::new(()),
             state: Mutex::new(FiberState::Pending),
             last_error: Mutex::new(None),
             resolved_providers: Mutex::new(Vec::new()),

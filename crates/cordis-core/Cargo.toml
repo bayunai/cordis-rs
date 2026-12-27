@@ -53,3 +53,7 @@ harness = false
 [[bench]]
 name = "contention_tail"
 harness = false
+
+[[bench]]
+name = "scheduler_changes"
+harness = false

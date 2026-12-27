@@ -180,7 +180,7 @@ impl Registry {
                 },
             );
         }
-        self.mark_dirty();
+        self.mark_service_dirty(key);
         Ok(provider_id)
     }
 
@@ -249,7 +249,7 @@ impl Registry {
             ready_changed
         };
         if changed {
-            self.mark_dirty();
+            self.mark_service_dirty(service);
         }
         result.map(|_| ())
     }

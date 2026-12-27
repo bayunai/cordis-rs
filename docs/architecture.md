@@ -53,6 +53,8 @@
 
 - `Runtime::new()` **必须**在 Tokio Runtime 上下文中调用，否则返回 `SchedulerUnavailable`。
 - 创建时启动**唯一**的响应式重算调度器；Provider / 注入撤销通过 `Notify` 唤醒。
+- Provider 注册或就绪状态改变时，按批次合并变化的 `ServiceId`。遍历可调度 Fiber 时，声明依赖与变化集合无交集就跳过快照复制和 Provider 解析。相同服务的不同隔离区仍由原解析器判定。Scope 释放、Fiber 生命周期变化等请求全量检查，优先于同批局部变化。取批后到达的变化进入下一批，`settle()` 只唤醒待处理工作。
+- 用 `cargo bench -p cordis-core --bench scheduler_changes` 测量一次不可用、恢复就绪及两次等待稳定的合计时间。输出单位为纳秒，建图与每轮状态检查不计时。
 - 调度器持有取消令牌与 `JoinHandle`；关闭后不再处理 dirty。
 
 ## Isolation
