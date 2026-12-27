@@ -4,6 +4,8 @@
 
 mod dispose;
 mod resources;
+mod task;
+pub use task::{TaskError, TaskHandle};
 
 use crate::CoreError;
 use std::{
@@ -286,10 +288,10 @@ impl EffectScope {
     }
 
     /// Start work only after it has atomically joined this Scope's resource set.
-    pub(crate) fn spawn_task(
+    pub(crate) fn spawn_task<T: Send + 'static>(
         &self,
-        future: impl Future<Output = ()> + Send + 'static,
-    ) -> Result<(), CoreError> {
+        future: impl Future<Output = T> + Send + 'static,
+    ) -> Result<TaskHandle<T>, CoreError> {
         let mut resources = self
             .inner
             .resources
@@ -298,9 +300,10 @@ impl EffectScope {
         if self.is_disposed() {
             return Err(CoreError::ContextDisposed);
         }
-        let task = self.inner.handle.spawn(future);
+        let (result, work) = TaskHandle::wrap(future);
+        let task = self.inner.handle.spawn(work);
         resources.work.push(ManagedWork::Task(task));
-        Ok(())
+        Ok(result)
     }
 }
 

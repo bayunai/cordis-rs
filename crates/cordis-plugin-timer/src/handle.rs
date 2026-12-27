@@ -1,6 +1,7 @@
 //! 公开句柄类型：不暴露内部 token / channel / Mutex。
 
 use crate::TimerError;
+use cordis_core::TaskHandle;
 use futures_util::Stream;
 use std::{
     future::Future,
@@ -11,7 +12,7 @@ use std::{
     },
     task::{Context, Poll},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// 一次延迟或循环计时器的取消句柄。
@@ -38,16 +39,13 @@ impl Drop for TimerHandle {
 
 /// 可等待的一次延迟；输出 `Result<(), TimerError>`。
 pub struct TimerSleep {
-    rx: oneshot::Receiver<Result<(), TimerError>>,
+    task: TaskHandle<Result<(), TimerError>>,
     cancel: CancellationToken,
 }
 
 impl TimerSleep {
-    pub(crate) fn new(
-        rx: oneshot::Receiver<Result<(), TimerError>>,
-        cancel: CancellationToken,
-    ) -> Self {
-        Self { rx, cancel }
+    pub(crate) fn new(task: TaskHandle<Result<(), TimerError>>, cancel: CancellationToken) -> Self {
+        Self { task, cancel }
     }
 }
 
@@ -55,9 +53,9 @@ impl Future for TimerSleep {
     type Output = Result<(), TimerError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match Pin::new(&mut self.rx).poll(cx) {
+        match Pin::new(&mut self.task).poll(cx) {
             Poll::Ready(Ok(result)) => Poll::Ready(result),
-            Poll::Ready(Err(_)) => Poll::Ready(Err(TimerError::Disposed)),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(TimerError::Task(error))),
             Poll::Pending => Poll::Pending,
         }
     }

@@ -322,3 +322,18 @@ if config.servers.first().is_some_and(|server| server.port == 0) {
 ```
 
 没有特定字段的跨字段约束可用 `LoaderError::invalid_config`。受信任的宿主可从 `PluginBuild.source` 中的 `InvalidConfig.issue` 读取相对路径、消息和来源。配置表单仍使用脱敏的校验失败响应。内存输入没有对应原文时不会生成行列号。
+
+### 等待受控任务的结果
+
+`EffectContext::spawn` 返回 `Result<TaskHandle<T>, CoreError>`，其中 `T` 是异步任务的输出，必须满足 `Send + 'static`。后台任务仍可写成 `effect.spawn(...)?;`。以前把 spawn 作为函数尾表达式返回 `Result<(), CoreError>` 的代码需改为先用 `?` 检查登记结果，再返回 `Ok(())`。
+
+```rust
+let task = effect.spawn(|cancel| async move {
+    cancel.cancelled().await;
+    String::from("已完成收尾")
+})?;
+effect.dispose_wait().await?;
+let message = task.await?;
+```
+
+上例的外层函数需能转换 `CoreError` 和 `TaskError`。不要在同一任务中等待自身 Scope 释放。任务返回 `Result<T, E>` 时，等待句柄得到 `Result<Result<T, E>, TaskError>`。业务错误由调用方处理，丢弃句柄也会放弃业务错误。用 `&mut handle` 参与 `select!` 可以在其他分支胜出后继续等待。丢弃句柄不会中止任务。

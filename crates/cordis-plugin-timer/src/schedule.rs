@@ -12,7 +12,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 pub(crate) fn spawn_timeout<F>(
     effect: &EffectContext,
@@ -42,16 +42,14 @@ pub(crate) fn spawn_sleep(
 ) -> Result<TimerSleep, TimerError> {
     let cancel = effect.cancellation_token().child_token();
     let task_cancel = cancel.clone();
-    let (tx, rx) = oneshot::channel();
-    effect.spawn(move |_parent| async move {
-        let result = tokio::select! {
+    let task = effect.spawn(move |_parent| async move {
+        tokio::select! {
             biased;
             _ = task_cancel.cancelled() => Err(TimerError::Disposed),
             _ = tokio::time::sleep(delay) => Ok(()),
-        };
-        let _ = tx.send(result);
+        }
     })?;
-    Ok(TimerSleep::new(rx, cancel))
+    Ok(TimerSleep::new(task, cancel))
 }
 
 pub(crate) fn spawn_interval<F>(

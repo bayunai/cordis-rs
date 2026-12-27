@@ -25,7 +25,7 @@ pub use diagnostics::{
     EffectSnapshot, FiberSnapshot, IsolationSnapshot, PluginDefinitionSnapshot, ProviderSnapshot,
     RuntimeSnapshot, UnavailableDependencySnapshot,
 };
-pub use effect::EffectHandle;
+pub use effect::{EffectHandle, TaskError, TaskHandle};
 pub use error::{CoreError, EventListenerError};
 pub use event::listener::EventMode;
 pub use event::{

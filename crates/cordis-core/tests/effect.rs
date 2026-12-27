@@ -1231,3 +1231,80 @@ async fn parent_dispose_races_child_error_aggregates_once() {
     // 子已自行完成；父不得因丢子而提前 Ok。
     runtime.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn spawned_tasks_return_owned_values_and_business_errors() {
+    let runtime = runtime();
+    let effect = runtime.root().effect().unwrap();
+    let value = effect.spawn(|_| async { String::from("done") }).unwrap();
+    let business = effect
+        .spawn(|_| async { Err::<(), _>("rejected") })
+        .unwrap();
+    let (value, business) = tokio::try_join!(value, business).unwrap();
+    assert_eq!(value, "done");
+    assert_eq!(business, Err("rejected"));
+    effect.dispose_wait().await.unwrap();
+    assert!(matches!(
+        effect.spawn(|_| async { 42 }),
+        Err(CoreError::ContextDisposed)
+    ));
+}
+
+#[tokio::test]
+async fn cancelled_wait_retains_result_after_cooperative_shutdown() {
+    let runtime = runtime();
+    let effect = runtime.root().effect().unwrap();
+    let mut handle = effect
+        .spawn(|cancel| async move {
+            cancel.cancelled().await;
+            42
+        })
+        .unwrap();
+    assert!(futures_util::poll!(&mut handle).is_pending());
+    effect.dispose_wait().await.unwrap();
+    assert_eq!(handle.await.unwrap(), 42);
+}
+
+#[tokio::test]
+async fn dropping_result_handle_does_not_release_the_task() {
+    let runtime = runtime();
+    let effect = runtime.root().effect().unwrap();
+    let (tx, rx) = oneshot::channel();
+    let (unlock, gate) = oneshot::channel();
+    let finished = Arc::new(AtomicBool::new(false));
+    let flag = finished.clone();
+    drop(
+        effect
+            .spawn(move |cancel| async move {
+                cancel.cancelled().await;
+                tx.send(()).unwrap();
+                gate.await.unwrap();
+                flag.store(true, Ordering::SeqCst);
+                123
+            })
+            .unwrap(),
+    );
+    effect.dispose();
+    rx.await.unwrap();
+    let wait = effect.dispose_wait();
+    tokio::pin!(wait);
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    unlock.send(()).unwrap();
+    wait.await.unwrap();
+    assert!(finished.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn task_panic_reaches_handle_and_disposal_once() {
+    let runtime = runtime();
+    let effect = runtime.root().effect().unwrap();
+    let handle = effect.spawn(|_| async { panic!("worker panic") }).unwrap();
+    assert_eq!(handle.await.unwrap_err(), cordis_core::TaskError::Panicked);
+    let CoreError::DisposeFailed { errors } = effect.dispose_wait().await.unwrap_err() else {
+        panic!("missing task failure")
+    };
+    assert_eq!(
+        errors.iter().filter(|e| e.contains("worker panic")).count(),
+        1
+    );
+}

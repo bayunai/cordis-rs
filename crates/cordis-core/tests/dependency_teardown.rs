@@ -90,7 +90,8 @@ fn own_resource(effect: &EffectContext, state: Arc<ResourceState>) -> Result<(),
             assert!(state.consumer_task_done.load(Ordering::SeqCst));
         }
         state.cancelled.store(true, Ordering::SeqCst);
-    })
+    })?;
+    Ok(())
 }
 
 fn consume(

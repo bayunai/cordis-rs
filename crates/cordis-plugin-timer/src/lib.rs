@@ -16,6 +16,8 @@ use cordis_core::CoreError;
 #[derive(Debug, thiserror::Error)]
 pub enum TimerError {
     #[error(transparent)]
+    Task(#[from] cordis_core::TaskError),
+    #[error(transparent)]
     Core(#[from] CoreError),
     #[error("timer 已取消或所属 Effect 已释放")]
     Disposed,

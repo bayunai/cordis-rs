@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 破坏性变更：`EffectContext::spawn` 返回 `Result<TaskHandle<T>, CoreError>`。丢弃结果句柄不取消任务。原先直接返回 spawn 结果的单元返回函数需改用 `?;` 和 `Ok(())`。TimerSleep 复用任务句柄，新增 `TimerError::Task` 表示任务异常结束。
+
 - Loader 的 `ConfigIssue.frames` 从出错条目向外列出 Group 和 Include 声明位置，区分字段覆盖文件与条目声明文件。直接构造 `ConfigIssue` 时需提供 `frames`。
 
 - Loader 配置错误支持定位到 TOML、JSON、YAML 的值起点和外部 patch 文档。新增 `LoaderError::invalid_config_at` 和 `Loader::field_location_at`。破坏性变更包括 `InvalidConfig.message` 改为 `issue`，`PluginBuild.message` 改为 `source`，`FieldLocation` 增加 `position`，`EntryOptions` 增加不序列化的 `patch_sources`。直接构造普通条目可使用 `EntryOptions::new` 或将该字段初始化为 `Default::default()`。

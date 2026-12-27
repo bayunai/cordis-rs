@@ -216,3 +216,7 @@ Include 读取和写回时，将同一次 `compose_patches` 产生的索引附�
 `ConfigIssue.location` 指向最终生效的字段值。`ConfigIssue.frames` 按当前条目、所属 Group、外层 Include 的顺序记录每层声明的完整 Entry 地址和原文件位置。例如 deploy 插入条目、user 覆盖无效字段时，主位置指向 user 文件，首帧指向 deploy 的 insert 元素。Group 归属取自组合索引，不能从 Entry 地址拆出。没有来源的内存根不生成栈帧。
 
 递归预检优先使用当前操作的候选来源，挂载时使用正在协调的版本。栈帧只保存条目标识、文件路径、文档指针和可解析的行列，不包含配置值。跨 Core 生命周期错误边界时，来源栈以格式化文本保留。
+
+### 受控任务结果
+
+Scope 独占 Tokio 的 `JoinHandle<()>`，每次 spawn 通过一个 oneshot 通道将输出交给单次等待的 `TaskHandle<T>`，包括输出为单元类型的后台任务。Scope 释放只等待任务退出，不等待调用者读取结果。协作取消后任务仍可正常返回。结果交付前任务被中止时句柄报告 `TaskError::Cancelled`。任务轮询发生 panic 时，句柄报告 `TaskError::Panicked`，原 panic 继续交由 Tokio 捕获并由 Scope 在清理时聚合一次。

@@ -242,10 +242,13 @@ impl EffectContext {
 
     /// 受控释放会等待任务退出后再执行同一 Scope 的清理回调。
     /// 任务应响应取消令牌，避免等待这些清理回调发出退出信号。
-    pub fn spawn<F, Fut>(&self, task: F) -> Result<(), CoreError>
+    /// 返回值可通过句柄等待，丢弃句柄不会取消任务。业务错误属于返回值。
+    /// Scope 发出取消信号后任务仍能正常返回，panic 同时报告给句柄和释放协调器。
+    pub fn spawn<F, Fut>(&self, task: F) -> Result<crate::TaskHandle<Fut::Output>, CoreError>
     where
         F: FnOnce(CancellationToken) -> Fut + Send + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
+        Fut: Future + Send + 'static,
+        Fut::Output: Send + 'static,
     {
         if self.context.is_disposed() {
             return Err(CoreError::ContextDisposed);
