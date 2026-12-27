@@ -7,6 +7,43 @@ mod common;
 use common::*;
 
 #[tokio::test]
+async fn cleanup_waits_for_all_cancelled_tasks_even_after_task_panic() {
+    let runtime = runtime();
+    let effect = runtime.root().effect().unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    effect.spawn(|_| async { panic!("task failed") }).unwrap();
+    let (cancelled, observed) = oneshot::channel();
+    let (release, gate) = oneshot::channel();
+    let task_order = order.clone();
+    effect
+        .spawn(move |cancel| async move {
+            cancel.cancelled().await;
+            cancelled.send(()).unwrap();
+            gate.await.unwrap();
+            task_order.lock().unwrap().push("flush");
+        })
+        .unwrap();
+    let sync_order = order.clone();
+    effect.on_dispose(move || sync_order.lock().unwrap().push("sync"));
+    let async_order = order.clone();
+    effect
+        .on_dispose_async(move || async move {
+            async_order.lock().unwrap().push("async");
+            Ok(())
+        })
+        .unwrap();
+
+    effect.dispose();
+    observed.await.unwrap();
+    assert!(order.lock().unwrap().is_empty());
+    release.send(()).unwrap();
+    let error = effect.dispose_wait().await.unwrap_err();
+    assert!(matches!(error, CoreError::DisposeFailed { errors }
+        if errors.iter().any(|message| message.contains("task failed"))));
+    assert_eq!(*order.lock().unwrap(), ["flush", "sync", "async"]);
+}
+
+#[tokio::test]
 async fn shutdown_cancels_and_waits_for_controlled_tasks() {
     let runtime = runtime();
     let root = runtime.root();

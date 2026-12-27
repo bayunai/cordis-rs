@@ -149,7 +149,7 @@ Provider 开始释放时先标记 retiring，拒绝新绑定并请求已有消�
 - 具名 `EffectHandle`（`effect()` / `effect_named`）；记录父子、取消状态与资源计数。
 - Provider / 订阅 / 任务 / 子 Fiber 挂在创建它们的 Effect 或 Fiber 上；Context 只是视图，不能单独释放。
 - 每次 Scope 释放共享一个 `DisposeCompletion`：`dispose()` 后再 `dispose_wait()`（可多次）等待同一轮结果与同一聚合错误。
-- `dispose`：立即禁止目标 Scope 树新增工作并发布唯一 Completion，先关闭 Provider 新绑定、请求消费者卸载，再按依赖顺序进入实际清理。消费者完整结束后才取消本 Scope 任务；等待本轮用户回调和子 Scope 结束后，执行同步 `on_dispose`（LIFO）、async disposer（严格串行 LIFO）并收敛受控任务。同步清理不再承诺在 `dispose()` 返回前运行。
+- `dispose`：立即禁止目标 Scope 树新增工作并发布唯一 Completion，先关闭 Provider 新绑定、请求消费者卸载，再按依赖顺序进入实际清理。消费者和子 Scope 完整结束后才取消本 Scope 任务。等待本轮用户回调和全部受控任务结束后，依次执行同步 `on_dispose`（LIFO）和异步清理（严格串行 LIFO）。同步清理不再承诺在 `dispose()` 返回前运行。
 - `dispose_wait`：等待同一 `DisposeCompletion`；取消调用方等待不取消内部释放协调器。失败仍完成其他必要清理，聚合为 `DisposeFailed`；同一 Completion 的错误经依赖和父子路径汇合时按来源去重。
 - 长期后台工作用 `spawn`（带取消令牌）；一次性收尾用 `on_dispose_async`（无取消令牌）。子 Scope 使用独立令牌，由释放协调器按依赖顺序取消，不通过父令牌立即传播取消。
 - 仅 Drop Runtime 为非受控关闭：同步 cleanup + 终止已启动工作，**不**启动尚未执行的 async disposer，也不保证依赖卸载顺序；完整受控释放须 `dispose_wait` / `shutdown`。

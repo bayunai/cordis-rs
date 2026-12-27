@@ -228,7 +228,7 @@ impl EffectContext {
         self.context.inner.scope.cancellation()
     }
 
-    /// 请求释放当前 Effect 树，立即拒绝新工作；消费者排空后才取消任务并执行清理。
+    /// 请求释放当前 Effect 树，立即拒绝新工作；消费者排空后才取消任务，等待任务退出后再执行清理。
     /// 此调用不等待；清理错误上收至父 Scope，之后可用 `dispose_wait` 加入同一轮结果。
     pub fn dispose(&self) {
         self.context.inner.scope.dispose();
@@ -240,6 +240,8 @@ impl EffectContext {
         self.context.inner.scope.dispose_wait().await
     }
 
+    /// 受控释放会等待任务退出后再执行同一 Scope 的清理回调。
+    /// 任务应响应取消令牌，避免等待这些清理回调发出退出信号。
     pub fn spawn<F, Fut>(&self, task: F) -> Result<(), CoreError>
     where
         F: FnOnce(CancellationToken) -> Fut + Send + 'static,

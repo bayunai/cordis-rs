@@ -170,7 +170,7 @@ ctx.logger()?.info("hello");
 - `apply` 失败 → `FiberState::Failed`，句柄仍返回；查 `last_error()`。插件和派生注入均不会因依赖变化自动重试 Failed；显式调用 `restart()`，或对拥有型插件 Fiber 调用 `replace()` 恢复。
 - 更新执行对象调用 `fiber.replace(new)`，保留 Definition 身份。切换到另一个定义时，先 `Runtime::unmount(old_definition.id())`，再显式挂载新定义。
 - 生命周期回调内不得等待会反向等待自身 Scope 的 `dispose_wait` / `restart` / `replace`（`LifecycleReentrant { scope }`）。`unmount` 还拒绝同树或经服务依赖反向等待当前回调的目标（`UnmountReentrant`）；无关目标仍可卸载。同步及异步清理也受此检查约束。
-- `restart()`、`replace()` 和依赖 Provider 变更会先进入 `Unloading`，等待旧 Effect 的受控任务退出，再重新激活；不要在任务取消后继续使用旧实例资源。
+- `restart()`、`replace()` 和依赖 Provider 变更会先进入 `Unloading`，等待旧 Effect 的受控任务退出，再重新激活；任务收到取消信号后可使用本 Scope 管理的资源完成收尾。请直接响应取消令牌，等待同一 Scope 的清理回调来唤醒任务会导致死锁。
 - 宿主可通过 `Runtime::subscribe_fiber_states()` 观察状态；这是可能丢失的广播流，收到 `Lagged` 后应使用 `Runtime::diagnostics()` 重建当前状态。
 
 ## 依赖服务的清理

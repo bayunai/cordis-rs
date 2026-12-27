@@ -1,6 +1,6 @@
 //! Effect 清理与等待协调。
 //!
-//! 先关闭新绑定并排空消费者，再取消任务并执行同步/异步清理。
+//! 先关闭新绑定并排空消费者，再取消并等待受控任务退出，最后执行同步/异步清理。
 //! 资源集合定义见 `resources`，本文件只管处置时序。
 
 use std::{
@@ -279,6 +279,13 @@ impl EffectScope {
                     )
                 };
                 let mut errors = Vec::new();
+                // 任务收到取消信号后仍可使用本 Scope 的资源完成收尾。
+                for item in work {
+                    let ManagedWork::Task(task) = item;
+                    if let Err(error) = task.await {
+                        errors.push(format!("managed task join failed: {error}"));
+                    }
+                }
                 for cleanup in cleanups.into_iter().rev() {
                     USER_LIFECYCLE_CALLBACK.sync_scope(
                         LifecycleFrame {
@@ -290,12 +297,6 @@ impl EffectScope {
                 for disposer in async_disposers.into_iter().rev() {
                     if let Err(error) = run_async_disposer(disposer, &worker_scope).await {
                         errors.push(error);
-                    }
-                }
-                for item in work {
-                    let ManagedWork::Task(task) = item;
-                    if let Err(error) = task.await {
-                        errors.push(format!("managed task join failed: {error}"));
                     }
                 }
                 if !errors.is_empty() {
