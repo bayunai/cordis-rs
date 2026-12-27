@@ -8,6 +8,7 @@ use std::fmt;
 pub struct SourceRevision(
     std::sync::Arc<[u8]>,
     Option<std::sync::Arc<crate::PatchIndex>>,
+    Option<PositionResolver>,
 );
 
 // 位置是解析元数据，版本比较只看来源载荷。
@@ -18,20 +19,38 @@ impl PartialEq for SourceRevision {
 }
 impl Eq for SourceRevision {}
 
+/// 行、列均从 1 开始，列按 Unicode 字符计数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourcePosition {
+    pub line: usize,
+    pub column: usize,
+}
+
+/// 从当前版本的原始字节和 JSON Pointer 查找值的位置，不允许读盘。
+pub type PositionResolver = fn(&[u8], &str) -> Option<SourcePosition>;
+
 /// 已加载声明的来源文件与文件内 JSON Pointer，不包含配置值。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldLocation {
     pub source: String,
     pub pointer: String,
+    pub position: Option<SourcePosition>,
 }
 impl SourceRevision {
     pub fn new(value: impl Into<Vec<u8>>) -> Self {
-        Self(value.into().into(), None)
+        Self(value.into().into(), None, None)
     }
     /// 索引必须来自解析本版本时的同一次补丁组合。
     pub fn with_index(mut self, index: crate::PatchIndex) -> Self {
         self.1 = Some(index.into());
         self
+    }
+    pub fn with_positions(mut self, resolve: PositionResolver) -> Self {
+        self.2 = Some(resolve);
+        self
+    }
+    pub(crate) fn position(&self, pointer: &str) -> Option<SourcePosition> {
+        self.2?(&self.0, pointer)
     }
     pub(crate) fn index(&self) -> Option<&crate::PatchIndex> {
         self.1.as_deref()
@@ -94,4 +113,36 @@ pub trait EntryTreeSource: Send + Sync + 'static {
         config: &ExtensionsConfig,
         expected: &SourceRevision,
     ) -> Result<SourceRevision, SourceError>;
+}
+
+/// 按拼接顺序保存外部 patch 文档，文件内数组下标从零重新计数。
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct PatchSources(std::sync::Arc<Vec<(usize, String, SourceRevision)>>);
+
+impl PatchSources {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn push(&mut self, count: usize, source: String, revision: SourceRevision) {
+        if count != 0 {
+            std::sync::Arc::make_mut(&mut self.0).push((count, source, revision));
+        }
+    }
+
+    pub fn locate(&self, pointer: &str) -> Option<FieldLocation> {
+        let (number, tail) = pointer.strip_prefix("/patches/")?.split_once('/')?;
+        let mut index = number.parse::<usize>().ok()?;
+        for (count, source, revision) in self.0.iter() {
+            if index < *count {
+                let pointer = format!("/patches/{index}/{tail}");
+                return Some(FieldLocation {
+                    source: source.clone(),
+                    position: revision.position(&pointer),
+                    pointer,
+                });
+            }
+            index -= count;
+        }
+        None
+    }
 }

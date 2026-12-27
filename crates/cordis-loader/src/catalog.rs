@@ -21,18 +21,12 @@ fn parse_config<T: DeserializeOwned>(config: &toml::Value, id: &str) -> Result<T
     // 只报告结构路径，避免自定义 Deserialize 的错误文本回显输入。
     serde_path_to_error::deserialize(config.clone()).map_err(|error| {
         use serde_path_to_error::Segment;
-        let mut pointer = String::new();
-        for segment in error.path() {
-            match segment {
-                Segment::Map { key } => {
-                    pointer.push('/');
-                    pointer.push_str(&key.replace('~', "~0").replace('/', "~1"));
-                }
-                Segment::Seq { index } => pointer.push_str(&format!("/{index}")),
-                Segment::Enum { .. } | Segment::Unknown => break,
-            }
-        }
-        LoaderError::invalid_config(format!("factory `{id}` config{pointer} 反序列化失败"))
+        let path = error.path().iter().map_while(|segment| match segment {
+            Segment::Map { key } => Some(key.clone()),
+            Segment::Seq { index } => Some(index.to_string()),
+            Segment::Enum { .. } | Segment::Unknown => None,
+        });
+        LoaderError::invalid_config_at(path, format!("factory `{id}` 反序列化失败"))
     })
 }
 

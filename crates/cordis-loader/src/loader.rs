@@ -171,6 +171,16 @@ impl Loader {
         path: impl AsRef<str>,
         field: crate::EntryField,
     ) -> Result<Option<crate::FieldLocation>, LoaderControlError> {
+        self.field_location_at(path, field, &[]).await
+    }
+
+    /// 按字段内的原始键名和十进制数组下标查询，例如 &["servers", "0", "port"]。
+    pub async fn field_location_at(
+        &self,
+        path: impl AsRef<str>,
+        field: crate::EntryField,
+        segments: &[&str],
+    ) -> Result<Option<crate::FieldLocation>, LoaderControlError> {
         let inner = self.inner()?;
         let _control = inner.config_operations.lock().await;
         let (tree, local) = resolve_entry_path(&inner, path.as_ref());
@@ -178,7 +188,7 @@ impl Loader {
         tree.await_idle().await?;
         tree.ensure_open()?;
         crate::config::edit::find_entry(&tree.desired.lock().expect("desired").extensions, &local)?;
-        Ok(tree.field_location(&local, field))
+        Ok(tree.field_location(&local, field, &crate::error::field_pointer(segments)))
     }
 
     /// 受信任读取完整路径上的原始配置与 Catalog Schema；可含明文秘密。
@@ -416,6 +426,27 @@ impl ConfigTransaction {
         self.loader.prepare_entry_config(factory, config)
     }
 
+    /// 原子提交根载体配置及其外部 patch 文档位置。
+    pub async fn commit_layered_config(
+        &self,
+        path: &str,
+        expected: crate::ConfigRevision,
+        config: toml::Value,
+        required: Option<&str>,
+        sources: crate::PatchSources,
+    ) -> Result<crate::EntryConfigSnapshot, LoaderControlError> {
+        let inner = self.loader.inner()?;
+        crate::config_control::commit_owned(
+            &inner.root,
+            path,
+            expected,
+            config,
+            required.map(EntryId::from),
+            sources,
+        )
+        .await
+    }
+
     /// 提交载体配置时指定本次必须激活的子条目。
     pub async fn commit_entry_config_requiring(
         &self,
@@ -432,6 +463,7 @@ impl ConfigTransaction {
             expected,
             config,
             Some(EntryId::from(required.as_ref())),
+            Default::default(),
         )
         .await
     }
@@ -446,7 +478,15 @@ impl ConfigTransaction {
         let inner = self.loader.inner()?;
         let path = path.as_ref();
         let (tree, local) = resolve_entry_path(&inner, path);
-        crate::config_control::commit_owned(&tree, &local, expected, config, None).await
+        crate::config_control::commit_owned(
+            &tree,
+            &local,
+            expected,
+            config,
+            None,
+            Default::default(),
+        )
+        .await
     }
 }
 

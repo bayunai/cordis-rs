@@ -37,7 +37,7 @@ pub use config::{
     apply_patches, compose_patches,
 };
 pub use config_control::{ConfigRevision, EntryConfigSnapshot};
-pub use error::{ConfigProjectionError, LoaderError};
+pub use error::{ConfigIssue, ConfigProjectionError, LoaderError};
 pub use loader::{
     ConfigTransaction, LOADER, Loader, LoaderControlError, LoaderEvent, LoaderSubtree,
     MovePersistence,
@@ -47,7 +47,8 @@ pub use plugin::LoaderPlugin;
 pub use prepared::PreparedExtension;
 pub use snapshot::{EntryId, EntrySnapshot, LoaderSnapshot};
 pub use source::{
-    EntryTreeSource, FieldLocation, SourceDocument, SourceError, SourceErrorKind, SourceRevision,
+    EntryTreeSource, FieldLocation, PatchSources, PositionResolver, SourceDocument, SourceError,
+    SourceErrorKind, SourcePosition, SourceRevision,
 };
 pub use volatile::{ConfigClosed, ConfigRef, ConfigSnapshot, ConfigSubscription};
 

@@ -12,6 +12,7 @@ pub struct EntryUpdate {
 impl EntryUpdate {
     pub(super) fn apply_to(self, entry: &mut EntryOptions) {
         if let Some(config) = self.config {
+            entry.patch_sources = Default::default();
             entry.config = config;
         }
         if let Some(disabled) = self.disabled {
@@ -63,7 +64,7 @@ pub(crate) fn find_entry(
     lookup(entries, id)?.ok_or_else(|| LoaderControlError::EntryNotFound { path: id.into() })
 }
 
-pub(super) fn edit_entry(
+pub(crate) fn edit_entry(
     entries: &mut [EntryOptions],
     id: &str,
     edit: &mut impl FnMut(&mut EntryOptions) -> Result<(), LoaderError>,

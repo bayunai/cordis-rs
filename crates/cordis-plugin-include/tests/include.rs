@@ -840,6 +840,13 @@ async fn fields_follow_the_declaring_file_through_groups_and_patches() {
         loc.pointer,
         "/extensions/0/config/0/config/patches/0/config"
     );
+    let flag = loader
+        .field_location_at(path, EntryField::Config, &["flag"])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(flag.pointer, format!("{}/flag", loc.pointer));
+    assert!(flag.position.is_some());
     let loc = loader
         .field_location(path, EntryField::Disabled)
         .await
@@ -889,6 +896,7 @@ enable_logs = "secret-value"
         "{error}"
     );
     assert!(error.contains("/enable_logs"), "{error}");
+    assert!(error.contains("第 7 行，第 15 列"), "{error}");
     assert!(!error.contains("secret-value"));
     assert_eq!(
         loader
@@ -896,6 +904,126 @@ enable_logs = "secret-value"
             .await
             .unwrap(),
         Some(loc)
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn custom_validation_points_to_candidate_parent_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reports = include_entry("nested.toml");
+    reports.isolate = None;
+    let root = ExtensionsConfig {
+        version: 3,
+        extensions: vec![reports],
+    };
+    let mut child = include_entry("empty.toml");
+    child.id = "leaf".into();
+    let nested = ExtensionsConfig {
+        version: 3,
+        extensions: vec![child],
+    };
+    let cordis = write_tree(dir.path(), &root, &nested);
+    fs::write(
+        dir.path().join("empty.toml"),
+        "version = 3\nextensions = []\n",
+    )
+    .unwrap();
+    let (runtime, _fiber, loader) = mount(&cordis).await;
+    loader.await_idle().await.unwrap();
+    let tree = loader.subtree("include").unwrap();
+    fs::write(
+        &cordis,
+        r#"version = 3
+[[extensions]]
+id = "reports"
+name = "cordis:include"
+[extensions.config]
+path = "nested.toml"
+[[extensions.config.patches]]
+id = "leaf"
+[extensions.config.patches.config]
+path = ""
+"#,
+    )
+    .unwrap();
+    let error = tree.reload().await.unwrap_err();
+    let LoaderControlError::Loader(LoaderError::PluginBuild { source, .. }) = error else {
+        panic!("{error}")
+    };
+    let LoaderError::InvalidConfig { issue } = *source else {
+        panic!("{source}")
+    };
+    assert_eq!(issue.pointer, "/path");
+    assert_eq!(issue.message, "Include 路径不能为空");
+    let location = issue.location.unwrap();
+    assert!(location.source.ends_with("cordis.toml"), "{location:?}");
+    assert_eq!(
+        location.pointer,
+        "/extensions/0/config/patches/0/config/path"
+    );
+    assert_eq!(
+        location.position,
+        Some(cordis_loader::SourcePosition {
+            line: 10,
+            column: 8
+        })
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn external_user_patch_locates_validation_in_original_layer() {
+    use cordis_plugin_config_editor::{ConfigEditorConfig, prepare_root_include};
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    fs::write(file("root.toml"), "version = 3\nextensions = []\n").unwrap();
+    fs::write(
+        file("deploy.toml"),
+        r#"version = 1
+[[patches]]
+[[patches.insert]]
+id = "reports"
+name = "cordis:include"
+[patches.insert.config]
+path = "nested.toml"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        file("user.patches.toml"),
+        r#"version = 1
+[[patches]]
+id = "reports"
+[patches.config]
+path = ""
+"#,
+    )
+    .unwrap();
+    let cfg = ConfigEditorConfig::new(
+        vec![file("deploy.toml")],
+        file("user.patches.toml"),
+        file("home.toml"),
+    );
+    let entry = prepare_root_include(file("root.toml"), &cfg).await.unwrap();
+    let runtime = Runtime::new().unwrap();
+    let _fiber = runtime
+        .root()
+        .plugin(
+            &cordis_loader::PLUGIN_DEFINITION,
+            Arc::new(LoaderPlugin::new(catalog())),
+        )
+        .await
+        .unwrap();
+    let loader = runtime.root().get(LOADER).unwrap();
+    let error = loader
+        .create(entry, None, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("user.patches.toml#/patches/0/config/path（第 5 行，第 8 列）"),
+        "{error}"
     );
     runtime.shutdown().await.unwrap();
 }

@@ -29,6 +29,27 @@ pub(crate) fn format_panic_message(boundary: &str, payload: Box<dyn Any + Send>)
     }
 }
 
+/// 相对插件 config 的字段错误。message 只写校验规则，不含输入值。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigIssue {
+    pub pointer: String,
+    pub message: String,
+    pub location: Option<crate::FieldLocation>,
+}
+
+impl std::fmt::Display for ConfigIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(location) = &self.location {
+            write!(f, "{}#{}", location.source, location.pointer)?;
+            if let Some(position) = location.position {
+                write!(f, "（第 {} 行，第 {} 列）", position.line, position.column)?;
+            }
+            write!(f, " ")?;
+        }
+        write!(f, "config{} {}", self.pointer, self.message)
+    }
+}
+
 /// Loader 公开失败类型。
 ///
 /// 配置与构造错误发生在变更之前；生命周期错误表示至少一步编排已经提交。
@@ -83,13 +104,13 @@ pub enum LoaderError {
     },
     #[error("实例 {instance} 不存在")]
     UnknownInstance { instance: String },
-    #[error("插件配置无效: {message}")]
-    InvalidConfig { message: String },
-    #[error("实例 {instance}（工厂 {factory}）构造失败: {message}")]
+    #[error("插件配置无效: {issue}")]
+    InvalidConfig { issue: Box<ConfigIssue> },
+    #[error("实例 {instance}（工厂 {factory}）构造失败: {source}")]
     PluginBuild {
         instance: String,
         factory: String,
-        message: String,
+        source: Box<LoaderError>,
     },
     #[error("工厂边界 panic: {message}")]
     FactoryPanic { message: String },
@@ -134,8 +155,29 @@ impl LoaderError {
 
     /// 工厂在准备或构造阶段报告的配置错误。
     pub fn invalid_config(message: impl Into<String>) -> Self {
+        Self::invalid_config_at(std::iter::empty::<&str>(), message)
+    }
+
+    /// 路径按原始字段名及十进制数组下标分段，自动转义 JSON Pointer。
+    pub fn invalid_config_at(
+        path: impl IntoIterator<Item = impl AsRef<str>>,
+        message: impl Into<String>,
+    ) -> Self {
         Self::InvalidConfig {
-            message: message.into(),
+            issue: Box::new(ConfigIssue {
+                pointer: field_pointer(path),
+                message: message.into(),
+                location: None,
+            }),
         }
     }
+}
+
+pub(crate) fn field_pointer(path: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+    let mut pointer = String::new();
+    for part in path {
+        pointer.push('/');
+        pointer.push_str(&part.as_ref().replace('~', "~0").replace('/', "~1"));
+    }
+    pointer
 }

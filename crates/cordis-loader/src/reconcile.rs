@@ -1008,7 +1008,7 @@ pub(crate) async fn build_plan_plugins(
         .map_err(|error| LoaderError::PluginBuild {
             instance: path.to_string(),
             factory: node.options.name.clone(),
-            message: error.to_string(),
+            source: Box::new(error),
         })?;
         let (result, resolved) = result;
         node.resolved = resolved.clone();

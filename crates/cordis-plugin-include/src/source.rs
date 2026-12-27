@@ -323,7 +323,9 @@ impl FileWork {
         let composed = compose_patches(&self.format.parse(&bytes)?, &self.config.patches)?;
         Ok(SourceDocument {
             config: composed.config,
-            revision: SourceRevision::new(bytes).with_index(composed.index),
+            revision: SourceRevision::new(bytes)
+                .with_index(composed.index)
+                .with_positions(self.format.resolver()),
         })
     }
     fn check_revision(&self, expected: &SourceRevision) -> Result<(), SourceError> {
@@ -351,7 +353,9 @@ impl FileWork {
                 "写回结果被 patches 覆盖，无法保留目标配置",
             ));
         }
-        Ok(SourceRevision::new(bytes).with_index(reconstructed.index))
+        Ok(SourceRevision::new(bytes)
+            .with_index(reconstructed.index)
+            .with_positions(self.format.resolver()))
     }
 }
 

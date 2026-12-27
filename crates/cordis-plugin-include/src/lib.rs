@@ -6,11 +6,13 @@
 
 mod codec;
 mod config;
+mod position;
 mod root;
 mod source;
 
 pub use codec::read_extensions_file;
 pub use config::IncludeConfig;
+pub use position::toml_position;
 pub use root::{include_root_entry, load_extensions};
 pub use source::{FileSource, INCLUDE_LOCATION, IncludeLocation};
 
@@ -27,7 +29,7 @@ impl ExtensionFactory for IncludeFactory {
     fn prepare(&self, config: IncludeConfig) -> Result<PreparedExtension, LoaderError> {
         config
             .validate()
-            .map_err(|error| LoaderError::invalid_config(error.to_string()))?;
+            .map_err(|error| LoaderError::invalid_config_at(["path"], error.to_string()))?;
         Ok(PreparedExtension::tree(
             config.path.clone(),
             config,

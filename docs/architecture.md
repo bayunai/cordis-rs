@@ -207,4 +207,6 @@ Include 读取和写回时，将同一次 `compose_patches` 产生的索引附�
 
 受信任的宿主可以调用 `loader.field_location("main:database", EntryField::Config).await?`，也可读取 `snapshot_entry_config` 的 `location`。例如同一个插件的配置可位于父文件的 `/extensions/0/config/patches/2/config`，而禁用标志归子文件的 `/extensions/1/disabled`。文件内路径使用 JSON Pointer，数组从零开始。省略的字段指向逻辑归属位置，不保证文档中存在该键。内存声明、未结算的树或无索引来源返回 None。文件路径仅供受信任的诊断使用。
 
-预检错误使用候选版本。文件声明显示来源和配置指针，patch 显示所属 Include 地址和相对指针，避免在父树提交前引用旧位置。反序列化失败只报告可识别的字段路径，不回显原始 Serde 错误文本。未通过预检的 reload 不会替换已提交索引。
+用 `field_location_at(path, EntryField::Config, &["servers", "0", "port"])` 定位嵌套值。`FieldLocation.position` 使用从 1 开始的行和 Unicode 字符列。Include 按需解析已加载的 TOML、JSON 或 YAML 字节，不重新读盘。缺失字段、无独立源位置的隐式节点或无法精确映射的 YAML 别名子路径不标注行列。
+
+预检错误使用候选版本。递归预检在当前 future 内传递候选来源，挂载阶段通过父树正在执行的协调记录解析 patch，查询只使用已提交版本。ConfigEditor 在根 Include 上附加不参与序列化的 `PatchSources`，按 deploy、user、home 各原文的实际条数将组合序号转换为文件内序号。来源原文仅供受信任的诊断使用。反序列化失败只报告可识别的字段路径，不回显原始 Serde 错误文本。未通过预检的 reload 不会替换已提交索引。

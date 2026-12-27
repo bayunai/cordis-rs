@@ -307,3 +307,18 @@ Provider 应注册在实际拥有服务资源的 Scope。该 Scope 的普通子 
 ## 静态插件定义声明
 
 推荐用 `cordis_core::plugin_definition!(pub static PLUGIN_DEFINITION = "app.plugin";);` 声明共享定义。文档注释和属性写在宏参数内部，直接修饰生成的静态定义；支持 `pub(crate)` 等可见性及函数内声明。宏只接受名称字面量，不关联执行类型、不自动登记 Factory。动态定义继续使用 `PluginDefinition::named(name)`，匿名定义使用 `anonymous()`；每次创建新定义都获得独立身份，克隆才共享身份。挂载与 Catalog 登记仍显式引用定义句柄。
+
+### 自定义配置校验
+
+在 Factory 的 `prepare` 中按配置文件中的字段名报告校验错误。每个键或数组下标占一段，Loader 负责 JSON Pointer 转义。只写校验规则，避免把凭据、原始输入或自定义反序列化错误带入日志。
+
+```rust
+if config.servers.first().is_some_and(|server| server.port == 0) {
+    return Err(LoaderError::invalid_config_at(
+        ["servers", "0", "port"],
+        "端口必须大于零",
+    ));
+}
+```
+
+没有特定字段的跨字段约束可用 `LoaderError::invalid_config`。受信任的宿主可从 `PluginBuild.source` 中的 `InvalidConfig.issue` 读取相对路径、消息和来源。配置表单仍使用脱敏的校验失败响应。内存输入没有对应原文时不会生成行列号。

@@ -1237,6 +1237,7 @@ fn rejects_unsupported_config_versions_and_invalid_groups() {
         Err(LoaderError::UnsupportedVersion { .. })
     ));
     let bad = config(vec![EntryOptions {
+        patch_sources: Default::default(),
         id: "bad".into(),
         name: "demo.value".into(),
         config: toml::Value::Table(toml::Table::new()),

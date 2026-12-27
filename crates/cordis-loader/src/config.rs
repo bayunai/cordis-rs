@@ -47,6 +47,9 @@ pub type IsolateConfig = BTreeMap<String, IsolateValue>;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntryOptions {
+    /// 宿主拼接根 Include 时附带的来源，仅驻留内存。
+    #[serde(skip)]
+    pub patch_sources: crate::PatchSources,
     /// 所属 EntryTree 内唯一的本地 ID；Group 不建立独立命名空间。
     pub id: String,
     pub name: String,
@@ -69,6 +72,7 @@ fn empty_table() -> toml::Value {
 impl EntryOptions {
     pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
         Self {
+            patch_sources: Default::default(),
             id: id.into(),
             name: name.into(),
             config: empty_table(),
@@ -80,6 +84,7 @@ impl EntryOptions {
     }
     pub fn group(id: impl Into<String>, children: Vec<EntryOptions>) -> Result<Self, LoaderError> {
         Ok(Self {
+            patch_sources: Default::default(),
             id: id.into(),
             name: GROUP_NAME.into(),
             config: toml::Value::try_from(children).map_err(|error| LoaderError::InvalidEntry {

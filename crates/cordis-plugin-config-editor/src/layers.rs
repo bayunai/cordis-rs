@@ -453,7 +453,13 @@ impl LayerEngine {
         include.patches = candidate.patches();
         let published = candidate.publish(edit).await?;
         if let Err(error) = self
-            .apply_include_patches(tx, include.clone(), revision, required)
+            .apply_include_patches(
+                tx,
+                include.clone(),
+                revision,
+                required,
+                candidate.sources(Some(&published)),
+            )
             .await
         {
             if let Err(restore_error) = published.restore(edit).await {
@@ -470,8 +476,14 @@ impl LayerEngine {
                 if current != previous_include && current != include {
                     return Err(self.layer_conflict());
                 }
-                self.apply_include_patches(tx, previous_include, revision, None)
-                    .await
+                self.apply_include_patches(
+                    tx,
+                    previous_include,
+                    revision,
+                    None,
+                    previous.sources(None),
+                )
+                .await
             }
             .await;
             if let Err(recovery) = recovery {
@@ -491,21 +503,14 @@ impl LayerEngine {
         include: IncludeConfig,
         revision: ConfigRevision,
         required: Option<&str>,
+        sources: cordis_loader::PatchSources,
     ) -> Result<(), LoaderControlError> {
         // 即便声明未变，之前失败的来源绑定仍可能需要协调；交给 Loader 判断。
         let config = toml::Value::try_from(&include)
             .map_err(|_| user_layer_error("无法序列化 Include 配置以同步 patches".into()))?;
-        match required {
-            Some(required) => {
-                tx.commit_entry_config_requiring(&self.include_root, revision, config, required)
-                    .await
-            }
-            None => {
-                tx.commit_entry_config(&self.include_root, revision, config)
-                    .await
-            }
-        }
-        .map_err(map_form_edit_error)?;
+        tx.commit_layered_config(&self.include_root, revision, config, required, sources)
+            .await
+            .map_err(map_form_edit_error)?;
         tx.await_idle().await.map_err(map_form_edit_error)?;
         Ok(())
     }
@@ -541,7 +546,7 @@ impl LayerEngine {
                     let (mut include, revision) = engine.include_config(tx).await?;
                     include.patches = snapshot.patches();
                     engine
-                        .apply_include_patches(tx, include, revision, None)
+                        .apply_include_patches(tx, include, revision, None, snapshot.sources(None))
                         .await
                 })
             })

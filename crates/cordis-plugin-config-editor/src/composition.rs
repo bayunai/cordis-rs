@@ -45,6 +45,7 @@ pub async fn prepare_root_include(
         .config
         .try_into()
         .map_err(|_| layer_error("无法解析生成的根 Include 配置".into()))?;
+    entry.patch_sources = snapshot.sources(None);
     include.patches = snapshot.patches();
     entry.config = toml::Value::try_from(include)
         .map_err(|_| layer_error("无法序列化根 Include 配置".into()))?;
@@ -53,6 +54,7 @@ pub async fn prepare_root_include(
 
 /// 原文仅用于提交前比较，不能输出到诊断中。
 struct SourceVersion {
+    count: usize,
     path: PathBuf,
     text: Option<String>,
 }
@@ -63,6 +65,7 @@ pub(crate) struct LayerSnapshot {
     pub(super) home: Arc<[EntryPatch]>,
     pub user: UserPatchDocument,
     versions: Arc<[SourceVersion]>,
+    user_path: PathBuf,
     home_source: Arc<SourceVersion>,
     original_user: Arc<Option<String>>,
     pub(super) home_text: Option<Arc<str>>,
@@ -81,7 +84,11 @@ impl LayerSnapshot {
             let mut read = |path: PathBuf| {
                 let text = read_source(&path)?;
                 let document = PatchFileDocument::parse(&path, &text)?;
-                versions.push(SourceVersion { path, text });
+                versions.push(SourceVersion {
+                    count: document.patches.len(),
+                    path,
+                    text,
+                });
                 Ok::<_, String>(document.patches)
             };
             let mut deploy = Vec::new();
@@ -90,6 +97,7 @@ impl LayerSnapshot {
             }
             let home_text = read_source(&home)?;
             let home_source = Arc::new(SourceVersion {
+                count: 0,
                 path: home,
                 text: home_text,
             });
@@ -101,6 +109,7 @@ impl LayerSnapshot {
                 deploy: deploy.into(),
                 home: home.into(),
                 user,
+                user_path,
                 versions: versions.into(),
                 home_source,
                 original_user: Arc::new(text),
@@ -115,6 +124,7 @@ impl LayerSnapshot {
         Self {
             deploy: self.deploy.clone(),
             home: self.home.clone(),
+            user_path: self.user_path.clone(),
             versions: self.versions.clone(),
             home_source: self.home_source.clone(),
             original_user: self.original_user.clone(),
@@ -130,6 +140,42 @@ impl LayerSnapshot {
             .chain(user)
             .chain(self.home.iter().cloned())
             .collect()
+    }
+
+    pub(super) fn sources(
+        &self,
+        published: Option<&PublishedPatch>,
+    ) -> cordis_loader::PatchSources {
+        let mut sources = cordis_loader::PatchSources::default();
+        let mut add = |path: &Path, text: Option<&str>, count| {
+            let text = match published {
+                Some(file) if file.path == path => file.text.as_deref(),
+                _ => text,
+            };
+            if count != 0 {
+                let bytes = text.expect("parsed patches require a document").as_bytes();
+                sources.push(
+                    count,
+                    path.display().to_string(),
+                    cordis_loader::SourceRevision::new(bytes)
+                        .with_positions(cordis_plugin_include::toml_position),
+                );
+            }
+        };
+        for file in self.versions.iter() {
+            add(&file.path, file.text.as_deref(), file.count);
+        }
+        add(
+            &self.user_path,
+            self.original_user.as_ref().as_deref(),
+            self.user.patches.len(),
+        );
+        add(
+            &self.home_source.path,
+            self.home_source.text.as_deref(),
+            self.home.len(),
+        );
+        sources
     }
 
     pub fn patches(&self) -> Vec<EntryPatch> {
@@ -357,6 +403,20 @@ mod tests {
         config.include_root = "project".into();
         let entry = prepare_root_include(&root_path, &config).await.unwrap();
         assert_eq!(entry.id, "project");
+        for (i, file) in [&deploy_path, &user_path, &home_path].iter().enumerate() {
+            let suffix = if i == 0 {
+                "insert/0/config/value"
+            } else {
+                "config/value"
+            };
+            let loc = entry
+                .patch_sources
+                .locate(&format!("/patches/{i}/{suffix}"))
+                .unwrap();
+            assert_eq!(loc.source, file.display().to_string());
+            assert_eq!(loc.pointer, format!("/patches/0/{suffix}"));
+            assert!(loc.position.is_some());
+        }
         let include: IncludeConfig = entry.config.try_into().unwrap();
         assert!(include.path.is_absolute());
         assert_eq!(include.patches.len(), 3);

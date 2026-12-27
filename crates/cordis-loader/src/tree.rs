@@ -21,15 +21,59 @@ use std::{
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+// 递归预检尚未创建 ReconcileCompletion。只在本次 future 内传递候选祖先，
+// 不向并发读取者发布，也不把未持久化的内存更新误定位到旧文件。
+tokio::task_local! {
+    static PREFLIGHT: Vec<(u128, Candidate)>;
+}
+
+#[derive(Clone, Default)]
+struct Candidate {
+    revision: Option<SourceRevision>,
+    layers: HashMap<String, crate::PatchSources>,
+}
+
+impl Candidate {
+    fn new(config: &ExtensionsConfig, revision: Option<SourceRevision>) -> Self {
+        let layers = config
+            .extensions
+            .iter()
+            .filter(|entry| !entry.patch_sources.is_empty())
+            .map(|entry| (entry.id.clone(), entry.patch_sources.clone()))
+            .collect();
+        Self { revision, layers }
+    }
+
+    fn locate(
+        &self,
+        tree: &RuntimeTree,
+        owner: &str,
+        pointer: &str,
+    ) -> Option<crate::FieldLocation> {
+        if let Some(sources) = self.layers.get(owner) {
+            return sources.locate(pointer);
+        }
+        tree.locate(
+            self.revision.as_ref()?,
+            owner,
+            crate::EntryField::Config,
+            pointer,
+            true,
+        )
+    }
+}
+
 pub(crate) struct ReconcileCompletion {
+    candidate: Candidate,
     notify: Notify,
     result: Mutex<Option<Result<LoaderSnapshot, LoaderError>>>,
     retain: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ReconcileCompletion {
-    fn new() -> Arc<Self> {
+    fn new(candidate: Candidate) -> Arc<Self> {
         Arc::new(Self {
+            candidate,
             notify: Notify::new(),
             result: Mutex::new(None),
             retain: Mutex::new(None),
@@ -235,7 +279,12 @@ impl RuntimeTree {
         Box<dyn std::future::Future<Output = Result<PreparedTreePlan, LoaderError>> + Send + '_>,
     > {
         // 来源定义可递归预检嵌套树，装箱打断 Future 类型递归。
-        Box::pin(async move {
+        let mut candidates = PREFLIGHT.try_with(Clone::clone).unwrap_or_default();
+        candidates.push((
+            self.config_identity,
+            Candidate::new(&config, revision.clone()),
+        ));
+        Box::pin(PREFLIGHT.scope(candidates, async move {
             let prefix = if self.prefix.as_str().is_empty() {
                 None
             } else {
@@ -270,7 +319,7 @@ impl RuntimeTree {
                 config,
                 revision,
             })
-        })
+        }))
     }
 
     // 显式装箱打断“树载体协调嵌套树”的异步类型递归；不另起不受等待的业务任务。
@@ -294,7 +343,8 @@ impl RuntimeTree {
                 if slot.is_some() {
                     return Err(LoaderError::ReconcileBusy);
                 }
-                let completion = ReconcileCompletion::new();
+                let completion =
+                    ReconcileCompletion::new(Candidate::new(&config, revision.clone()));
                 // 生命周期失败可能已经替换或释放部分实例，因此在协调开始时失效令牌，
                 // 而不是仅在完整 desired 或配置文件成功提交后递增。
                 tree.config_generation
@@ -529,28 +579,26 @@ impl RuntimeTree {
         Ok(plan_reconcile(&entries, &desired, &roots, true, None)?.is_empty())
     }
 
-    // 预检只使用候选版本。父树可能还在提交，patch 用所属 Include 的完整地址定位。
     fn locate_build_error(
         &self,
         mut error: LoaderError,
         revision: Option<&SourceRevision>,
     ) -> LoaderError {
         if let LoaderError::PluginBuild {
-            instance, message, ..
+            instance, source, ..
         } = &mut error
-            && let Some(index) = revision.and_then(SourceRevision::index)
+            && let LoaderError::InvalidConfig { issue } = source.as_mut()
+            && let Some(revision) = revision
             && let Some((prefix, local)) = instance.rsplit_once(':')
             && prefix == self.prefix.as_str()
-            && let Some(pointer) = index.field_pointer(local, crate::EntryField::Config)
         {
-            let owner = if index.field(local, crate::EntryField::Config)
-                != Some(crate::PatchOrigin::Source)
-            {
-                format!("Entry {prefix} config")
-            } else {
-                self.source_id.clone().expect("source tree")
-            };
-            *message = format!("{owner}#{pointer} {message}");
+            issue.location = self.locate(
+                revision,
+                local,
+                crate::EntryField::Config,
+                &issue.pointer,
+                true,
+            );
         }
         error
     }
@@ -559,25 +607,71 @@ impl RuntimeTree {
         &self,
         local: &str,
         field: crate::EntryField,
+        suffix: &str,
     ) -> Option<crate::FieldLocation> {
         if self.unsettled.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
         let revision = self.revision.lock().expect("revision").clone()?;
+        self.locate(&revision, local, field, suffix, false)
+    }
+
+    // 在递归到父来源前拼好完整路径，只有最外层实际声明文件能解析行列。
+    fn locate(
+        &self,
+        revision: &SourceRevision,
+        local: &str,
+        field: crate::EntryField,
+        suffix: &str,
+        validating: bool,
+    ) -> Option<crate::FieldLocation> {
         let index = revision.index()?;
-        let pointer = index.field_pointer(local, field)?;
-        if index.field(local, field)? != crate::PatchOrigin::Source {
-            let parent = self.parent_tree.upgrade()?;
-            let (_, owner) = self.prefix.as_str().rsplit_once(':')?;
-            let mut location = parent.field_location(owner, crate::EntryField::Config)?;
-            location.pointer.push_str(&pointer);
-            Some(location)
-        } else {
-            Some(crate::FieldLocation {
+        let mut pointer = index.field_pointer(local, field)?;
+        pointer.push_str(suffix);
+        if index.field(local, field)? == crate::PatchOrigin::Source {
+            return Some(crate::FieldLocation {
                 source: self.source_id.clone()?,
+                position: revision.position(&pointer),
                 pointer,
-            })
+            });
         }
+        let parent = self.parent_tree.upgrade()?;
+        let owner = self.prefix.as_str().rsplit(':').next()?;
+        if validating {
+            let candidate = PREFLIGHT
+                .try_with(|stack| {
+                    stack
+                        .iter()
+                        .rev()
+                        .find(|(id, _)| *id == parent.config_identity)
+                        .map(|(_, revision)| revision.clone())
+                })
+                .ok()
+                .flatten();
+            if let Some(candidate) = candidate {
+                return candidate.locate(&parent, owner, &pointer);
+            }
+            let inflight = parent.reconcile.lock().expect("reconcile slot").clone();
+            if let Some(inflight) = inflight {
+                return inflight.candidate.locate(&parent, owner, &pointer);
+            }
+        }
+        if parent.prefix.as_str().is_empty() {
+            if parent.unsettled.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+            let sources = parent
+                .desired
+                .lock()
+                .expect("desired")
+                .extensions
+                .iter()
+                .find(|entry| entry.id == owner)?
+                .patch_sources
+                .clone();
+            return sources.locate(&pointer);
+        }
+        parent.field_location(owner, crate::EntryField::Config, &pointer)
     }
 
     pub(crate) fn needs_reconcile(&self) -> bool {
@@ -700,7 +794,7 @@ mod tests {
     async fn idle_observer_waits_for_failed_reconcile_but_returns_actual_snapshot() {
         let runtime = Runtime::new().unwrap();
         let tree = RuntimeTree::new_root(ExtensionCatalog::new(), runtime.root()).unwrap();
-        let completion = ReconcileCompletion::new();
+        let completion = ReconcileCompletion::new(Candidate::default());
         *tree.reconcile.lock().unwrap() = Some(completion.clone());
         let mut observer = Box::pin(tree.await_idle());
         assert!(
@@ -724,7 +818,7 @@ mod tests {
     async fn idle_observer_does_not_hide_lifecycle_coordinator_failure() {
         let runtime = Runtime::new().unwrap();
         let tree = RuntimeTree::new_root(ExtensionCatalog::new(), runtime.root()).unwrap();
-        let completion = ReconcileCompletion::new();
+        let completion = ReconcileCompletion::new(Candidate::default());
         *tree.reconcile.lock().unwrap() = Some(completion.clone());
         completion.finish(Err(LoaderError::Lifecycle {
             instance: "broken".into(),

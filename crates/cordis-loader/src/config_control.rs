@@ -1,7 +1,7 @@
 //! 受信任的 Entry 配置快照与整表提交；表单投影与字段操作属于 settings 插件。
 use crate::{
-    EntryId, EntryOptions, EntryUpdate, LoaderControlError, PreparedExtension,
-    config::edit::{find_entry, patch_entry},
+    EntryId, EntryOptions, LoaderControlError, PreparedExtension,
+    config::edit::{edit_entry, find_entry},
     loader::commit_tree_locked,
     tree::{RuntimeTree, ensure_tree_revision_control},
 };
@@ -103,7 +103,7 @@ pub(crate) async fn commit(
             .upgrade()
             .ok_or(LoaderControlError::LoaderUnavailable)?;
         let _control = loader.config_operations.lock().await;
-        commit_owned(&tree, &local, expected, config, None).await
+        commit_owned(&tree, &local, expected, config, None, Default::default()).await
     })
     .await
     .map_err(|_| LoaderControlError::ConfigOperationAborted)?
@@ -115,6 +115,7 @@ pub(crate) async fn commit_owned(
     expected: ConfigRevision,
     config: toml::Value,
     required: Option<EntryId>,
+    sources: crate::PatchSources,
 ) -> Result<EntryConfigSnapshot, LoaderControlError> {
     let _operation = tree.operations.lock().await;
     ensure_available(tree, local)?;
@@ -136,14 +137,15 @@ pub(crate) async fn commit_owned(
         catch_unwind(AssertUnwindSafe(|| factory.prepare(&entry.config)))
             .map_err(|_| LoaderControlError::ConfigValidation)?
             .map_err(|_| LoaderControlError::ConfigValidation)?;
-    patch_entry(
-        &mut target.extensions,
-        local,
-        EntryUpdate {
-            config: Some(entry.config),
-            ..Default::default()
-        },
-    )?;
+    entry.patch_sources = sources;
+    if !edit_entry(&mut target.extensions, local, &mut |target| {
+        *target = entry.clone();
+        Ok(())
+    })? {
+        return Err(LoaderControlError::EntryNotFound {
+            path: local.to_owned(),
+        });
+    }
     let full = full_path(tree, local);
     commit_tree_locked(tree, target, Some((full, prepared)), required)
         .await
@@ -199,7 +201,7 @@ fn view(
         resolved_schema: descriptor.resolved_schema,
         config: entry.config.clone(),
         resolved,
-        location: tree.field_location(local, crate::EntryField::Config),
+        location: tree.field_location(local, crate::EntryField::Config, ""),
         revision: tree.config_revision(),
     })
 }
